@@ -1,0 +1,2746 @@
+--[[
+    timebomb_duels -- recovered source (clean Lua/Luau)
+    ======================================================================
+    Original file  : "timebomb_duels.lua" -- Roblox Luau script protected
+                     with Luraph Obfuscator v15.2 (outer VM + nested VM).
+    How this file was produced:
+      * The Luraph loader chain was decoded with the offline sandbox
+        pipeline (trace -> chunk capture -> args replay), which recovered
+        the inner VM chunk (1,019,461 bytes).
+      * Inside that chunk Luraph kept 29 of the script's own functions as
+        *native Luau closures* (closure-maker wrappers around readable
+        code). Those were lifted 1:1 out of the chunk AST and are marked
+        below with [recovered] -- the logic is the original code, only
+        the minified identifiers (R/Q/u/S/p/W/...) were renamed from
+        their usage.
+      * A handful of tiny helpers (GetRoot, ScreenCheck, UI builders,
+        chams) only existed as VM bytecode. They were rebuilt from their
+        call sites and are marked [reconstructed]. Their behaviour is
+        inferred from how the recovered code calls them; the original
+        bodies are not present as native code in the protected file.
+      * Numeric tuning constants (HITBOX.*, speeds, ranges) were decoded
+        at runtime inside the VM and are not recoverable statically; the
+        defaults below are marked [estimated] -- field names are exact.
+    Feature set (from the recovered code):
+      ESP / Visuals, Chams, Self-transparency, TpWalk (Pulse/Bhop/Lowhop),
+      Hitbox expander (Dynamic mode, ping compensation, touch pulse),
+      AutoBomb arena cache, NickHider (text rewriting), VanishUsers,
+      climb control, anti-snapback, ping monitor, notifications.
+]]
+
+-- =========================================================================
+-- Services and player handles
+-- =========================================================================
+
+local Khub = loadstring(game:HttpGet("https://raw.githubusercontent.com/kyielpambid-pixel/Khub-Premium-/refs/heads/main/Khub%20ui%20library"))()
+local session = type(getgenv) == "function" and getgenv() or _G
+if session.KhubTimebombPublic and session.KhubTimebombPublic.Shutdown then
+    pcall(session.KhubTimebombPublic.Shutdown)
+end
+local Players       = game:GetService("Players")
+local RunService    = game:GetService("RunService")
+local Workspace     = game:GetService("Workspace")
+
+local LocalPlayer   = Players.LocalPlayer
+while not LocalPlayer do task.wait() LocalPlayer = Players.LocalPlayer end
+local running = true
+local connections = {}
+local function track(conn) connections[#connections + 1] = conn return conn end
+local VIOLET = Color3.fromRGB(165, 95, 255)
+
+-- =========================================================================
+-- Configuration  (field names recovered from the closures)
+-- =========================================================================
+
+local Config = {
+    ShuttingDown = false,
+
+    Visuals = {
+        Enabled        = true,
+        ChamsEnabled   = false,
+        TeamCheck      = true,
+        SelfEnabled    = false,
+        SelfOpacity    = 1,
+        SelfTransDirty = false,
+
+        BoxScale      = 1,
+        BoxStyle      = "Filled",  -- "Filled" | "Outline" | "Corners" | "Rounded"
+        GlowEnabled   = true,
+        GlowSize      = 11,
+        OutlineColor  = nil,        -- Color3, falls back to a lighter fill
+        FillColor     = VIOLET,        -- [estimated]
+        FillTransparency = 0.7,                     -- [estimated]
+        Nametags      = true,
+        Distance      = true,
+        ToolText      = true,
+        InfoFields    = { ["Bomb Timer"] = true },
+
+        ESPParts = {},   -- [player] = part record (container, glow, stroke, ...)
+        LastESPFrame = 0,
+        LastMyArena = nil,
+    },
+
+    TpWalk = {
+        Enabled    = false,
+        BombOnly   = false,
+        Mode       = "Pulse",   -- "Pulse" | "Bhop" | "Lowhop" | "Dynamic"
+        PulsePhase = 0,
+        RayCharacter = nil,
+        RayParams  = nil,
+    },
+
+    Hitbox = {
+        Enabled           = false,
+        Multiplier        = 4,
+        Mode              = "Dynamic",  -- "Dynamic" | "New" | static number
+        OnlyWithBomb      = false,
+        TeamCheck         = true,
+        WallCheck         = true,
+        NearestOnly       = false,
+        TouchPulse        = false,
+        HitChance         = 100,
+        TrueLimbs         = false,
+        CloseRangeVanilla = false,
+        ArenaCheck        = true,
+        OnScreenOnly      = false,
+        Parts             = { "Torso", "Head" },  -- resized part order
+        UpdateRate        = 20,
+        LastUpdate        = 0,
+        TickDt            = nil,
+    },
+
+    AutoBomb = {
+        ArenaCache      = {},   -- [arena model] = { Parts, SlotParts, Min/Max, MinX..MaxZ }
+        ArenaCacheTime  = 0,
+        ArenaCacheGen   = 0,
+    },
+
+    NickHider = {
+        Enabled    = false,
+        OtherAlias = "",
+        -- pairs of { pattern, replacement } scanned against GUI text
+        Replacements = {},
+    },
+
+    VanishUsers = {},   -- [player] = true while the player is vanished
+}
+
+-- Numeric tuning constants. Field names are exact (they appear verbatim in
+-- the recovered closures); the values were decoded inside the VM, so the
+-- numbers here are [estimated] starting points.
+local HITBOX = {
+    MinSize              = 4,
+    MaxSize              = 14,
+    EnemyLeadBase        = 0,
+    MaxEnemyLead         = 2,
+    MaxMyLead            = 1,
+    MaxPingCompensation  = 0.25,
+    PingSizeCompensation = 1,
+    ContactMargin        = 2,
+    MarginPer100Ping     = 0.5,
+    NormalRange          = 8,
+    VanillaExitPad       = 2,
+    ContactPad           = 1,
+    SizeQuantum          = 0.5,
+    ShrinkDecay          = 4,
+    OverlapGrowthRate    = 8,
+    MaxOverlapStep       = 2,
+    CycleRate            = 3,
+    TouchPulseInterval   = 0.1,
+    WallCheckInterval    = 0.1,
+    NominalDt            = 1 / 30,
+    MinDecayScale        = 0.25,
+}
+
+-- =========================================================================
+-- Runtime state
+-- =========================================================================
+
+local PingState       = { Value = 0, StatPart = nil }
+local HitboxModule                            -- forward declaration
+
+-- =========================================================================
+-- Small utilities
+-- =========================================================================
+
+-- [reconstructed] Util.GetRoot -- every call site uses it as
+-- Util.GetRoot(character) -> HumanoidRootPart
+local function GetRoot(char)
+    return char and char:FindFirstChild("HumanoidRootPart") or nil
+end
+
+-- [reconstructed] Util.GetBody -- used as Util.GetBody() with no args in the
+-- TpWalk step and as Util.GetBody(player) in the visuals step.
+local function GetBody(plr)
+    if plr ~= nil then
+        return plr.Character
+    end
+    return LocalPlayer.Character
+end
+
+-- [reconstructed] Util.ScreenCheck(pos) -- called by the hitbox step before a
+-- target is accepted; compares the world position against the camera view.
+local function ScreenCheck(pos)
+    local cam = Workspace.CurrentCamera
+    if not cam then
+        return false
+    end
+    local sp, onScreen = cam:WorldToViewportPoint(pos)
+    return onScreen and sp.Z > 0
+end
+
+-- [recovered] closure @0,166382 -- StarterGui notification with a retry loop
+local function Notify(title, text, duration)
+    if not running then return end
+    pcall(function() Khub:Island(tostring(title), tostring(text), "Info", duration or 4) end)
+end
+
+-- [recovered] closure @0,674831 -- wall check used by the hitbox step.
+-- LosTable = per-target cache table (fields: losStamp, losClear, WallParams
+-- are shared through the caller's state); identity = target record.
+local WallParams
+local function HasLineOfSight(rec, targetRoot, myRoot, now)
+    if (now - (rec.losStamp or 0)) < HITBOX.WallCheckInterval then
+        return rec.losClear
+    end
+    rec.losStamp = now
+    if not WallParams then
+        WallParams = RaycastParams.new()
+        WallParams.FilterType = Enum.RaycastFilterType.Exclude
+    end
+    local exclude = {}
+    local myChar = LocalPlayer.Character
+    local chars = Workspace:FindFirstChild("Characters") or myChar
+    table.insert(exclude, myChar)
+    -- exclude the vanish ghost clone folder if the game builds one
+    local vanishClone = Workspace:FindFirstChild("VanishClone")
+    local function addTree(node)
+        if not node then return end
+        for _, d in ipairs(node:GetDescendants()) do
+            table.insert(exclude, d)
+        end
+    end
+    addTree(chars)
+    addTree(vanishClone)
+    WallParams.FilterDescendantsInstances = exclude
+
+    local from = targetRoot.Position
+    local hit = Workspace:Raycast(from, myRoot.Position - from, WallParams)
+    rec.losClear = (hit == nil) or not hit.Instance.CanCollide
+    return rec.losClear
+end
+
+-- [recovered] closure @0,417398 -- ping monitor: prefers the in-game
+-- "NetworkStats > Data Ping" value, falls back to Stats.Network:GetNetworkPing().
+local function PingMonitor()
+    if PingState.StatPart == nil then
+        local stats = game:GetService("Stats")
+        local netStats = stats:FindFirstChildOfClass("NetworkStats") or stats:FindFirstChild("Network")
+        if netStats then
+            PingState.StatPart = netStats:FindFirstChild("Data Ping")
+            if PingState.StatPart == nil then
+                local items = netStats:FindFirstChild("ServerStatsItem")
+                PingState.StatPart = (items and items:FindFirstChild("Data Ping")) or nil
+            end
+        end
+    end
+    if PingState.StatPart then
+        local ok, value = pcall(PingState.StatPart.GetValue, PingState.StatPart)
+        if ok and type(value) == "number" and value > 0 then
+            PingState.Value = value
+        end
+    else
+        local ok, value = pcall(function()
+            local stats = game:GetService("Stats")
+            local network = stats and stats.Network
+            return network:GetNetworkPing() * 1000
+        end)
+        if ok and type(value) == "number" and value >= 0 then
+            PingState.Value = value
+        end
+    end
+end
+
+-- =========================================================================
+-- Arena cache (AutoBomb support)
+-- =========================================================================
+
+local Arena = {}
+Arena.Cache = Config.AutoBomb.ArenaCache
+Arena.Gen = { value = 0 }          -- cache generation counter
+Arena.RangeSq = 3600 * 3600        -- [estimated] squared arena re-check range
+Arena.CheckInterval = 1            -- [estimated] seconds between arena re-checks
+Arena.TeamInterval = 0.45             -- [estimated] seconds between team re-checks
+
+-- per-player cache records used by Arena.GetArenaOf / IsTeammate
+Arena.Records = {}
+
+-- [recovered] closure @0,521157 -- builds the bounding data for one arena
+-- model: half-extent boxes for every BasePart (skipping "Slots"), plus
+-- slot pads and overall Min/Max.
+function Arena.BuildCacheEntry(cache, arenaModel)
+    local slots = arenaModel:FindFirstChild("Slots")
+    local parts, slotParts = {}, {}
+    if slots then
+        for _, obj in ipairs(slots:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                local size = obj.Size
+                slotParts[#slotParts + 1] = {
+                    ObjectCFrame = obj.CFrame,
+                    HX = (size.X * 0.5) + 1.5,
+                    HZ = (size.Z * 0.5) + 1.5,
+                    Top = (obj.Position.Y + (size.Y * 0.5)) + 8,
+                    Bottom = (obj.Position.Y - (size.Y * 0.5)) - 2,
+                }
+            end
+        end
+    end
+    local block = arenaModel:FindFirstChild("Block")
+    local scanList
+    if block and block:IsA("BasePart") then
+        scanList = { block }
+    else
+        local map = arenaModel:FindFirstChild("Map")
+        scanList = (map and map:GetDescendants()) or arenaModel:GetDescendants()
+    end
+    local used, minX, minY, minZ, maxX, maxY, maxZ = 0, math.huge, math.huge, math.huge, -math.huge, -math.huge, -math.huge
+    for i = 1, #scanList do
+        local obj = scanList[i]
+        if obj:IsA("BasePart") then
+            if slots and obj:IsDescendantOf(slots) then
+                -- slot parts are tracked separately
+            else
+                local cf, size = obj.CFrame, obj.Size
+                local hx, hy, hz = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
+                used = used + 1
+                parts[used] = { ObjectCFrame = cf, HX = hx, HY = hy, HZ = hz }
+                local cx, cy, cz = cf.X, cf.Y, cf.Z
+                if (cx - hx) < minX then minX = cx - hx end
+                if (cy - hy) < minY then minY = cy - hy end
+                if (cz - hz) < minZ then minZ = cz - hz end
+                if (cx + hx) > maxX then maxX = cx + hx end
+                if (cy + hy) > maxY then maxY = cy + hy end
+                if (cz + hz) > maxZ then maxZ = cz + hz end
+            end
+        end
+    end
+    local entry = { Parts = parts, SlotParts = slotParts }
+    if used > 0 then
+        entry.Min = Vector3.new(minX, minY, minZ)
+        entry.Max = Vector3.new(maxX, maxY, maxZ)
+        entry.MinX, entry.MinY, entry.MinZ = minX, minY, minZ
+        entry.MaxX, entry.MaxY, entry.MaxZ = maxX, maxY, maxZ
+    end
+    cache[arenaModel] = entry
+end
+
+-- [recovered] closure @0,918268 -- resolves which cached arena a position
+-- belongs to (AABB pass, then per-part oriented-box test).
+function Arena.GetArenaAtPosition(anchor)
+    if not anchor then
+        return nil
+    end
+    local pos = anchor.Position
+    local px, py, pz = pos.X, pos.Y, pos.Z
+    local fallback, bestScore
+    for arenaModel, entry in pairs(Config.AutoBomb.ArenaCache) do
+        local inside = entry.MinX
+        if inside and (px >= entry.MinX) and (px <= entry.MaxX)
+            and (py >= entry.MinY) and (py <= entry.MaxY)
+            and (pz >= entry.MinZ) and (pz <= entry.MaxZ) then
+            local list = entry.Parts
+            for i = 1, #list do
+                local box = list[i]
+                local rel = box.ObjectCFrame:PointToObjectSpace(pos)
+                if math.abs(rel.X) <= box.HX then
+                    if math.abs(rel.Y) <= box.HY then
+                        if math.abs(rel.Z) <= box.HZ then
+                            return arenaModel
+                        end
+                    end
+                end
+            end
+        end
+        if entry.MinX and px >= entry.MinX - 8 and px <= entry.MaxX + 8
+            and pz >= entry.MinZ - 8 and pz <= entry.MaxZ + 8
+            and py >= entry.MinY - 24 and py <= entry.MaxY + 65 then
+            local cx, cz = (entry.MinX + entry.MaxX) * 0.5, (entry.MinZ + entry.MaxZ) * 0.5
+            local score = (px - cx)^2 + (pz - cz)^2
+            if not bestScore or score < bestScore then
+                fallback, bestScore = arenaModel, score
+            end
+        end
+    end
+    return fallback
+end
+
+-- [recovered] closure @0,231883 -- full arena cache rebuild (used whenever
+-- the cache is empty or a full generation rollover happens).
+function Arena.RebuildArenaCache()
+    local cache = Arena.Cache
+    local arenas = Workspace:FindFirstChild("Arenas")
+    if not arenas then
+        Config.AutoBomb.ArenaCacheTime = tick()
+        Arena.Gen.value = Arena.Gen.value + 1
+        return
+    end
+    Arena.Gen.value = 0
+    table.clear(cache)
+    local children = arenas:GetChildren()
+    table.sort(children, function(a, b)
+        return a.Name < b.Name
+    end)
+    for _, child in ipairs(children) do
+        Arena.BuildCacheEntry(cache, child)
+    end
+    Config.AutoBomb.ArenaCacheTime = tick()
+    Arena.Gen.value = Arena.Gen.value + 1
+end
+
+-- [recovered] closure @0,917836 -- incremental rebuild: rebuilds one arena
+-- per call and rolls the generation counter over when done.
+function Arena.RebuildArenaCacheStep()
+    local cache = Arena.Cache
+    local arenas = Workspace:FindFirstChild("Arenas")
+    if not arenas then
+        Config.AutoBomb.ArenaCacheTime = tick()
+        return
+    end
+    if next(cache) == nil then
+        Arena.RebuildArenaCache()
+        return
+    end
+    local children = arenas:GetChildren()
+    local gen = Arena.Gen.value
+    if gen >= #children then
+        Arena.Gen.value = 0
+        for arena in pairs(cache) do
+            if not arena.Parent then cache[arena] = nil end
+        end
+        Config.AutoBomb.ArenaCacheTime = tick()
+        return
+    end
+    Arena.Gen.value = Arena.Gen.value + 1
+    Arena.BuildCacheEntry(cache, children[Arena.Gen.value])
+end
+
+-- [recovered] closure @0,167733 -- cached arena lookup for a root part;
+-- keeps the result until the part moves too far or the cache generation changes.
+function Arena.GetArenaOfCached(rec, root, now)
+    local pos = root.Position
+    if rec.arenaPos then
+        local dx, dy, dz = pos.X - rec.arenaPos.X, pos.Y - rec.arenaPos.Y, pos.Z - rec.arenaPos.Z
+        if rec.arenaGen == Arena.Gen.value then
+            if (((dx * dx) + (dy * dy)) + (dz * dz)) < Arena.RangeSq then
+                if (now - rec.arenaCheckTime) < Arena.CheckInterval then
+                    return rec.arena
+                end
+            end
+        end
+    end
+    rec.arena = Arena.GetArenaAtPosition(root)
+    rec.arenaCheckTime = now
+    rec.arenaPos = pos
+    rec.arenaGen = Arena.Gen.value
+    return rec.arena
+end
+
+-- [recovered] closure @0,402575 -- team check. The game tags teammates with a
+-- "TeamHighlight" child, so their presence is the team signal (cached).
+function Arena.IsTeammate(plr, rec, now)
+    if (now - (rec.teamCheckTime or 0)) > Arena.TeamInterval then
+        local myTeam, theirTeam = LocalPlayer.Team, plr.Team
+        local ally = myTeam ~= nil and theirTeam ~= nil and myTeam == theirTeam
+        local char = plr.Character
+        if not ally and (plr:FindFirstChild("TeamHighlight")
+            or (char and char:FindFirstChild("TeamHighlight", true))) then
+            ally = true
+        end
+        if not ally and char then
+            for _, obj in ipairs(char:GetDescendants()) do
+                if obj:IsA("Highlight") and obj.Enabled then
+                    local color = obj.FillColor
+                    if color.G > color.R * 1.3 and color.G > color.B * 1.2 then
+                        ally = true
+                        break
+                    end
+                end
+            end
+        end
+        rec.isTeammate = ally
+        rec.teamCheckTime = now
+    end
+    return rec.isTeammate == true
+end
+
+-- own-arena tracking record shared by the hitbox and visuals steps
+Arena.MyState = { arena = nil, pos = nil, t = 0, gen = nil }
+
+-- =========================================================================
+-- TpWalk  (walk-speed manipulation: Pulse / Bhop / Lowhop)
+-- =========================================================================
+
+local TpWalk = {}
+TpWalk.State = {
+    LastStep = 0,
+    Budget = 16,        -- [estimated] boxed per-step distance budget (studs)
+}
+
+-- [recovered] closure @0,221618 -- runs every frame while TpWalk is enabled.
+function TpWalk.Step()
+    local char = GetBody()
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if char then
+        if not hum then
+            return
+        elseif root then
+            if hum.Health <= 0 then
+                return
+            end
+        else
+            return
+        end
+    else
+        return
+    end
+    if Config.TpWalk.BombOnly then
+        if not char:FindFirstChildOfClass("Tool") then
+            return
+        end
+    end
+    local dir = hum.MoveDirection
+    if dir.Magnitude < 0.05 then
+        return
+    end
+    local now = tick()
+    local dt = math.clamp(now - TpWalk.State.LastStep, 0, 0.05)
+    TpWalk.State.LastStep = now
+    if dt <= 0 then
+        return
+    end
+    local pulseOn, pulseSpeed, mode, mult = 0.4, 2.5, Config.TpWalk.Mode, 1
+    if mode == "Pulse" then
+        Config.TpWalk.PulsePhase = Config.TpWalk.PulsePhase + dt
+        mult = (((Config.TpWalk.PulsePhase % 0.8) < pulseOn) and pulseSpeed) or 0.25
+    end
+    local dist = (math.max(TpWalk.State.Budget - 16, 0) * dt) * mult
+    if dist > 0 then
+        local dirUnit = dir.Unit
+        if Config.TpWalk.RayCharacter ~= char then
+            Config.TpWalk.RayCharacter = char
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = { char }
+            Config.TpWalk.RayParams = params
+        end
+        local origin = root.Position
+        local hit, move = Workspace:Raycast(origin, dirUnit * (dist + 0.5), Config.TpWalk.RayParams), dirUnit * dist
+        if hit then
+            if hit.Instance.CanCollide then
+                local slide = dirUnit - (hit.Normal * dirUnit:Dot(hit.Normal))
+                if slide.Magnitude >= 0.05 then move = (slide.Unit * dist) * 0.8 end
+            end
+        end
+        root.CFrame = root.CFrame + move
+    end
+    if (mode == "Bhop") or (mode == "Lowhop") then
+        local state = hum:GetState()
+        if (state ~= Enum.HumanoidStateType.Jumping) and (state ~= Enum.HumanoidStateType.Freefall) then
+            pcall(function()
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end)
+        elseif mode == "Lowhop" then
+            local vel = root.AssemblyLinearVelocity
+            local fallG = Workspace.Gravity * 1.6
+            local newY = math.max(vel.Y - (fallG * dt), -55)
+            if newY < vel.Y then
+                root.AssemblyLinearVelocity = Vector3.new(vel.X, newY, vel.Z)
+            end
+        end
+    end
+end
+
+-- =========================================================================
+-- Hitbox expander
+-- =========================================================================
+
+HitboxModule = {
+    OrigSize = {},      -- [part] = snapshot table (Size, Transparency, ...)
+    ExpandedParts = {}, -- [part] = true while expanded (persistent)
+    ExpandedNow = {},   -- [part] = true expanded this frame
+    TargetRecs = {},    -- frame-local candidate arrays
+    TargetDist = {},
+    TargetLeadDist = {},
+    ShrinkHold = 2,     -- [estimated] seconds before a stale size invalidates
+    BodyRecords = {},   -- [character] = { humanoid, parts, root }
+}
+
+-- [reconstructed] per-character record: parts by name + humanoid + root.
+-- The original GetBody helper exists only as VM bytecode; the recovered hitbox
+-- step reads rec.humanoid / rec.parts.Torso / rec.parts.Head / rec.root.
+function HitboxModule.GetBodyRecord(char)
+    local rec = HitboxModule.BodyRecords[char]
+    if rec then
+        if not rec.humanoid or not rec.humanoid.Parent then
+            rec.humanoid = char:FindFirstChildOfClass("Humanoid")
+        end
+        if not rec.root or not rec.root.Parent then
+            rec.root = char:FindFirstChild("HumanoidRootPart")
+        end
+        for _, obj in ipairs(char:GetChildren()) do
+            if obj:IsA("BasePart") then rec.parts[obj.Name] = obj end
+        end
+        return rec
+    end
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    local parts = {}
+    for _, obj in ipairs(char:GetChildren()) do
+        if obj:IsA("BasePart") then
+            parts[obj.Name] = obj
+        end
+    end
+    rec = {
+        humanoid = humanoid,
+        parts = parts,
+        root = parts.HumanoidRootPart or char:FindFirstChild("HumanoidRootPart"),
+    }
+    HitboxModule.BodyRecords[char] = rec
+    return rec
+end
+
+-- [recovered] closure @0,283256 -- hitbox tick: frame-rate independent rate
+-- limiter with dt smoothing, drives HitboxModule.Step.
+function HitboxModule.Tick()
+    if not Config.Hitbox.Enabled then
+        return
+    end
+    local now = tick()
+    local elapsed = now - Config.Hitbox.LastUpdate
+    if elapsed < (1 / Config.Hitbox.UpdateRate) then
+        return
+    end
+    Config.Hitbox.LastUpdate = now
+    local clamped, smoothed = math.clamp(elapsed, 0.001, 1), Config.Hitbox.TickDt or HITBOX.NominalDt
+    smoothed = smoothed + (clamped - smoothed) * 0.1
+    Config.Hitbox.TickDt = smoothed
+    local scale = math.clamp(HITBOX.NominalDt / smoothed, HITBOX.MinDecayScale, 1)
+    local ok, err = pcall(HitboxModule.Step, now, scale)
+    if not ok then
+        HitboxModule.LastError = tostring(err)
+        if now - (HitboxModule.LastErrorAt or 0) >= 5 then
+            HitboxModule.LastErrorAt = now
+            warn("[Khub Timebomb Public] Hitbox step: " .. tostring(err))
+            Notify("Hitbox error", tostring(err), 5)
+        end
+    else
+        HitboxModule.LastError = nil
+    end
+end
+
+-- [recovered] closure @0,894042 -- touch-pulse firing (bomb handle contact
+-- spam with a hit chance), used instead of physical part growth.
+function HitboxModule.TouchPulse(rec, handle, dist, growBase, now)
+    if dist > growBase then
+        return
+    end
+    if (now - (rec.pulseStamp or 0)) < HITBOX.TouchPulseInterval then
+        return
+    end
+    rec.pulseStamp = now
+    if math.random(1, 100) > (Config.Hitbox.HitChance or 100) then
+        return
+    end
+    for _, part in pairs(rec.parts) do
+        if part.Parent then
+            pcall(firetouchinterest, handle, part, 0)
+            pcall(firetouchinterest, handle, part, 1)
+        end
+    end
+end
+
+-- [recovered] closure @0,429605 -- grows one body part to `size` (quantised),
+-- snapshots the original values once, disables collisions against the own
+-- character (NoCollisionConstraint "VanishHitboxNcc") and optionally clones
+-- the limb as a visible "true limb" ghost.
+local function EnsureTrueLimbsFolder(parent)
+    -- [reconstructed] the original used a VM helper (R[6]); it builds/returns
+    -- the "VanishTrueLimbs" container the restore code looks for.
+    local folder = parent and parent:FindFirstChild("VanishTrueLimbs")
+    if not folder then
+        folder = Instance.new("Folder")
+        folder.Name = "VanishTrueLimbs"
+        folder.Parent = parent
+    end
+    return folder
+end
+
+function HitboxModule.ExpandPart(part, size)
+    local snap = HitboxModule.OrigSize[part]
+    if not snap then
+        local face = part:FindFirstChild("face")
+        snap = {}
+        snap.Size = part.Size
+        snap.Transparency = ((part.Transparency < 1) and part.Transparency) or 0
+        snap.CanCollide = part.CanCollide
+        snap.Massless = part.Massless
+        snap.CollisionGroup = part.CollisionGroup
+        snap.Face = ((face and face:IsA("Decal")) and face) or nil
+        snap.FaceTransparency = ((face and face:IsA("Decal")) and (((face.Transparency < 1) and face.Transparency) or 0)) or nil
+        HitboxModule.OrigSize[part] = snap
+    end
+    local wanted = math.floor((size / HITBOX.SizeQuantum) + 0.5) * HITBOX.SizeQuantum
+    local currentMax = math.max(snap.Size.X, snap.Size.Y, snap.Size.Z)
+    wanted = math.max(wanted, currentMax)
+    local target = snap.Target
+    if (not target) or target.X ~= wanted then
+        target = Vector3.new(wanted, wanted, wanted)
+        snap.Target = target
+    end
+    if part.CanCollide then
+        part.CanCollide = false
+    end
+    if not part.Massless then
+        part.Massless = true
+    end
+    if string.find(part.Name, "Leg", 1, true) then
+        if snap.CanQuery == nil then
+            snap.CanQuery = part.CanQuery
+        end
+        if part.CanQuery then
+            part.CanQuery = false
+        end
+    end
+    local myChar = LocalPlayer.Character
+    local clone = Config.InvisClone
+    clone = (clone and clone.Parent) and clone or nil
+    if myChar and ((snap.NccChar ~= myChar) or (snap.NccClone ~= clone)) then
+        if snap.Ncc then
+            for _, ncc in ipairs(snap.Ncc) do
+                pcall(function()
+                    ncc:Destroy()
+                end)
+            end
+        end
+        local nccs = {}
+        local list = myChar:GetDescendants()
+        if clone then
+            for _, obj in ipairs(clone:GetDescendants()) do
+                list[#list + 1] = obj
+            end
+        end
+        snap.NccClone = clone
+        for _, obj in ipairs(list) do
+            if obj:IsA("BasePart") then
+                local ncc = Instance.new("NoCollisionConstraint")
+                ncc.Name = "VanishHitboxNcc"
+                ncc.Part0 = part
+                ncc.Part1 = obj
+                ncc.Parent = part
+                nccs[#nccs + 1] = ncc
+            end
+        end
+        snap.Ncc = nccs
+        snap.NccChar = myChar
+    end
+    if part.Size ~= target then
+        part.Size = target
+    end
+    if part.Transparency ~= 1 then
+        part.Transparency = 1
+    end
+    HitboxModule.ExpandedParts[part] = true
+    local face = snap.Face
+    if face then
+        if face.Parent == part then
+            if face.Transparency ~= 1 then
+                face.Transparency = 1
+            end
+        end
+    end
+    if Config.Hitbox.TrueLimbs then
+        if not (snap.Visual and snap.Visual.Parent) then
+            pcall(function()
+                local wasArchivable = part.Archivable
+                part.Archivable = true
+                local ghost = part:Clone()
+                part.Archivable = wasArchivable
+                for _, child in ipairs(ghost:GetChildren()) do
+                    if not child:IsA("DataModelMesh") then
+                        if not child:IsA("Decal") then
+                            if not child:IsA("SurfaceAppearance") then
+                                child:Destroy()
+                            end
+                        end
+                    end
+                end
+                if snap.FaceTransparency then
+                    local f = ghost:FindFirstChild("face")
+                    if f then
+                        f.Transparency = snap.FaceTransparency
+                    end
+                end
+                ghost.Size = snap.Size
+                ghost.Transparency = snap.Transparency
+                ghost.Anchored = true
+                ghost.CanCollide = false
+                ghost.CanQuery = false
+                ghost.CanTouch = false
+                ghost.Massless = true
+                ghost.CFrame = part.CFrame
+                ghost.Parent = (part.Parent and EnsureTrueLimbsFolder(part.Parent)) or Workspace.CurrentCamera
+                snap.Visual = ghost
+            end)
+        end
+    end
+end
+
+-- [recovered] closure @0,981588 -- restores one part to its snapshotted state
+-- and cleans up NCCs / ghost visuals.
+function HitboxModule.RestorePart(part)
+    local snap = HitboxModule.OrigSize[part]
+    if not snap then
+        return false
+    end
+    part.Size = snap.Size
+    part.Transparency = snap.Transparency
+    part.CanCollide = snap.CanCollide
+    part.Massless = snap.Massless
+    pcall(function()
+        part.CollisionGroup = snap.CollisionGroup
+    end)
+    local face = part:FindFirstChild("face")
+    if face then
+        if face:IsA("Decal") then
+            if snap.FaceTransparency then
+                face.Transparency = snap.FaceTransparency
+            end
+        end
+    end
+    if snap.CanQuery ~= nil then
+        pcall(function()
+            part.CanQuery = snap.CanQuery
+        end)
+    end
+    if snap.Ncc then
+        for _, ncc in ipairs(snap.Ncc) do
+            pcall(function()
+                ncc:Destroy()
+            end)
+        end
+        snap.Ncc = nil
+        snap.NccChar = nil
+        snap.NccClone = nil
+    end
+    if snap.Visual then
+        local holder = snap.Visual.Parent
+        pcall(function()
+            snap.Visual:Destroy()
+        end)
+        snap.Visual = nil
+        if holder and (holder.Name == "VanishTrueLimbs") then
+            if not holder:FindFirstChildWhichIsA("BasePart") then
+                pcall(function()
+                    holder:Destroy()
+                end)
+            end
+        end
+    end
+    HitboxModule.ExpandedParts[part] = nil
+    snap.Target = nil
+    return true
+end
+
+-- [recovered] closure @0,226882 -- the hitbox step: picks targets, computes
+-- per-target sizes (ping lead compensation, dynamic cycle mode), grows parts
+-- or fires the touch pulse, and resets parts that are no longer expanded.
+function HitboxModule.Step(now, dt)
+    dt = dt or 1
+    local myRoot = GetRoot(LocalPlayer.Character)
+    if not myRoot then
+        return
+    end
+    local myPos, myVel = myRoot.Position, myRoot.AssemblyLinearVelocity
+    local minSize = HITBOX.MinSize
+    local maxSize = math.min(HITBOX.MaxSize, 2 * Config.Hitbox.Multiplier)
+    local enemyLead = math.min((PingState.Value / 2000) + HITBOX.EnemyLeadBase, HITBOX.MaxEnemyLead)
+    local myLead = math.min(PingState.Value / 2000, HITBOX.MaxMyLead)
+    local pingComp = math.min(PingState.Value / 100, HITBOX.MaxPingCompensation) * HITBOX.PingSizeCompensation
+    local reach = Config.Hitbox.Multiplier + pingComp
+    if Config.Hitbox.CloseRangeVanilla then
+        reach = math.max(reach, ((HITBOX.NormalRange + HITBOX.VanillaExitPad) - (HITBOX.ContactMargin * 0.5)) - 1)
+    end
+    local margin, cycleSize = HITBOX.ContactMargin + (math.min(PingState.Value / 100, 4) * HITBOX.MarginPer100Ping), nil
+    if (Config.Hitbox.Mode == "Dynamic") or (Config.Hitbox.Mode == "New") then
+        local cycleCount = math.max(2, math.floor((2 * reach) + margin))
+        local phase = math.floor(tick() * HITBOX.CycleRate) % cycleCount
+        cycleSize = 1 + phase
+    end
+    local skipNoBomb = false
+    if Config.Hitbox.OnlyWithBomb then
+        local char = LocalPlayer.Character
+        skipNoBomb = (not char) or char:FindFirstChildOfClass("Tool") == nil
+    end
+    if (now - Config.AutoBomb.ArenaCacheTime) > Config.AutoBomb.ArenaRefreshInterval then
+        Arena.RebuildArenaCacheStep()
+    end
+    -- my arena tracking (refresh when moved too far or the cache regenerated)
+    local lastPos, far = Arena.MyState.pos, nil
+    if lastPos then
+        local dx, dy, dz = myPos.X - lastPos.X, myPos.Y - lastPos.Y, myPos.Z - lastPos.Z
+        far = (((dx * dx) + (dy * dy)) + (dz * dz)) >= Arena.RangeSq
+    else
+        far = true
+    end
+    if far or (Arena.MyState.gen ~= Arena.Gen.value) then
+        if (now - Arena.MyState.t) >= 0.25 then
+            Arena.MyState.arena = Arena.GetArenaAtPosition(myRoot)
+            Arena.MyState.t = now
+            Arena.MyState.pos = myPos
+            Arena.MyState.gen = Arena.Gen.value
+        end
+    end
+    local myArena = Arena.MyState.arena
+    local doArenaCheck = Config.Hitbox.ArenaCheck ~= false
+    if myArena or not doArenaCheck then
+        local entry = doArenaCheck and Config.AutoBomb.ArenaCache[myArena]
+        local bMin, bMax = entry and entry.Min, entry and entry.Max
+        local playerList = Players:GetPlayers()
+        local count = #playerList
+        for i = 1, count do
+            local plr = playerList[i]
+            if plr ~= LocalPlayer then
+                local char = plr.Character
+                if char then
+                    local rec = HitboxModule.GetBodyRecord(char)
+                    if rec.humanoid and rec.humanoid.Health > 0 then
+                        local skip
+                        if (Config.Hitbox.TeamCheck ~= false) and Arena.IsTeammate(plr, rec, now) then
+                            skip = true
+                        end
+                        if not skip then
+                            local part = rec.root or rec.parts.Torso or rec.parts.Head or next(rec.parts)
+                            if part then
+                                local inBounds = true
+                                if bMin then
+                                    local p3 = part.Position
+                                    inBounds = p3.X >= bMin.X - 8 and p3.X <= bMax.X + 8
+                                        and p3.Z >= bMin.Z - 8 and p3.Z <= bMax.Z + 8
+                                        and p3.Y >= bMin.Y - 24 and p3.Y <= bMax.Y + 65
+                                end
+                                local arenaOk
+                                if inBounds then
+                                    arenaOk = (not doArenaCheck) or Arena.GetArenaAtPosition(part) == myArena
+                                end
+                                local inSight
+                                if arenaOk then
+                                    if Config.Hitbox.WallCheck then
+                                        inSight = HasLineOfSight(rec, myRoot, part, now)
+                                    else
+                                        inSight = not Config.Hitbox.WallCheck
+                                    end
+                                else
+                                    inSight = arenaOk
+                                end
+                                if inSight then
+                                    if (not Config.Hitbox.OnScreenOnly) or ScreenCheck(part.Position) then
+                                        local tPos, tVel = part.Position, part.AssemblyLinearVelocity
+                                        local idx = #HitboxModule.TargetRecs + 1
+                                        HitboxModule.TargetRecs[idx] = rec
+                                        local delta = tPos - myPos
+                                        HitboxModule.TargetDist[idx] = math.sqrt(delta:Dot(delta))
+                                        local lead = (tPos + (tVel * enemyLead)) - (myPos + (myVel * myLead))
+                                        HitboxModule.TargetLeadDist[idx] = math.sqrt(lead:Dot(lead))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local targetCount = #HitboxModule.TargetRecs
+    HitboxModule.LastTargets = targetCount
+    local picked = nil
+    if Config.Hitbox.NearestOnly then
+        if targetCount > 1 then
+            local best = 1
+            for i = 2, targetCount do
+                if HitboxModule.TargetDist[i] < HitboxModule.TargetDist[best] then best = i end
+            end
+            HitboxModule.TargetRecs[1] = HitboxModule.TargetRecs[best]
+            HitboxModule.TargetDist[1] = HitboxModule.TargetDist[best]
+            HitboxModule.TargetLeadDist[1] = HitboxModule.TargetLeadDist[best]
+            picked = 1
+        else
+            picked = targetCount
+        end
+    else
+        picked = targetCount
+    end
+    local bombHandle = nil
+    if not skipNoBomb then
+        if firetouchinterest then
+            local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+            bombHandle = tool and tool:FindFirstChild("BombHandle")
+        end
+    end
+    local growBase, partNames = Config.Hitbox.Multiplier + 1, Config.Hitbox.Parts
+    for i = 1, picked do
+        local rec, dist, leadDist = HitboxModule.TargetRecs[i], HitboxModule.TargetDist[i], HitboxModule.TargetLeadDist[i]
+        if bombHandle then
+            if Config.Hitbox.TouchPulse then
+                HitboxModule.TouchPulse(rec, bombHandle, leadDist, growBase, now)
+            elseif dist <= (HITBOX.NormalRange + HITBOX.VanillaExitPad) then
+                HitboxModule.TouchPulse(rec, bombHandle, dist, math.huge, now)
+            end
+        end
+        local mainPart = rec.parts[partNames[1]]
+        local saved = mainPart and HitboxModule.OrigSize[mainPart]
+        local baseMax
+        if saved then baseMax = math.max(saved.Size.X, saved.Size.Y, saved.Size.Z)
+        elseif mainPart then baseMax = math.max(mainPart.Size.X, mainPart.Size.Y, mainPart.Size.Z) end
+        local vanillaZone = rec.vanillaZone
+        if Config.Hitbox.CloseRangeVanilla then
+            if vanillaZone then
+                if dist > (HITBOX.NormalRange + HITBOX.VanillaExitPad) then
+                    vanillaZone = false
+                end
+            elseif baseMax ~= nil then
+                if dist <= HITBOX.NormalRange then
+                    vanillaZone = true
+                end
+            end
+        else
+            vanillaZone = false
+        end
+        if skipNoBomb then
+            vanillaZone = true
+        end
+        rec.vanillaZone = vanillaZone
+        local targetSize
+        if vanillaZone then targetSize = baseMax
+        elseif cycleSize then targetSize = math.min(cycleSize, maxSize)
+        else targetSize = math.clamp(math.min(2 * leadDist, 2 * reach) + margin, minSize, maxSize) end
+        local current = rec.hitboxSize
+        if current and (now - rec.hitboxStamp) > HitboxModule.ShrinkHold then current = nil end
+        local stamp = rec.hitboxStamp
+        if current then
+            if vanillaZone then
+                rec.hitboxSize = targetSize
+            elseif targetSize >= current then
+                rec.hitboxSize = targetSize
+            elseif cycleSize then
+                rec.hitboxSize = targetSize
+            else
+                local decay = math.clamp(now - stamp, 0, 1)
+                rec.hitboxSize = math.max(targetSize, current - ((HITBOX.ShrinkDecay * dt) * decay))
+            end
+        else
+            rec.hitboxSize = targetSize
+        end
+        rec.hitboxStamp = now
+        current = rec.hitboxSize
+        if vanillaZone then
+            -- Restore only when explicitly using vanilla or not holding the required bomb.
+            local n = #partNames
+            for k = 1, n do
+                local part = rec.parts[partNames[k]]
+                if part then
+                    HitboxModule.RestorePart(part)
+                end
+            end
+        else
+            local useLead = (not cycleSize) and myPos ~= nil
+            local n = #partNames
+            for k = 1, n do
+                local part = rec.parts[partNames[k]]
+                if part then
+                    HitboxModule.ExpandedNow[part] = true
+                    local size = current
+                    if useLead then
+                        local extra = (part.Position - myPos).Magnitude - dist
+                        if extra > 0 then size = math.min(current + (2 * extra), HITBOX.MaxSize) else size = current end
+                    end
+                    if myPos then
+                        if string.find(part.Name, "Leg", 1, true) then
+                            local rel = part.CFrame:PointToObjectSpace(myPos)
+                            local cap = (2 * math.max(math.abs(rel.X) - 2, math.abs(rel.Y) - 3.5, math.abs(rel.Z) - 2)) - HITBOX.SizeQuantum
+                            size = math.min(size, cap)
+                        end
+                    end
+                    HitboxModule.ExpandPart(part, size)
+                end
+            end
+        end
+    end
+    for part in pairs(HitboxModule.ExpandedParts) do
+        if not HitboxModule.ExpandedNow[part] then
+            HitboxModule.RestorePart(part)
+        end
+    end
+    local expandedCount = 0
+    for part in pairs(HitboxModule.ExpandedParts) do
+        if part.Parent then expandedCount = expandedCount + 1 end
+    end
+    HitboxModule.LastExpanded = expandedCount
+    table.clear(HitboxModule.TargetRecs)
+    table.clear(HitboxModule.TargetDist)
+    table.clear(HitboxModule.TargetLeadDist)
+    table.clear(HitboxModule.ExpandedNow)
+end
+
+-- =========================================================================
+-- ESP / Visuals
+-- =========================================================================
+
+local Esp = {}
+Esp.Parts = Config.Visuals.ESPParts
+Esp.BaseBoxSize = 190          -- [estimated] boxed base box height (px @1 stud scale)
+Esp.MaxDistance = 2000         -- [estimated] boxed maximum ESP distance (studs)
+Esp.ViewportInterval = 0.05    -- [estimated] boxed viewport refresh period
+Esp.RenderInterval = 1 / 30    -- [estimated] boxed render period
+Esp.State = { LastViewportUpdate = 0, LastRender = 0 }
+
+-- [reconstructed] creates the on-screen record for one player: a container
+-- frame with glow frames, stroke, corner brackets, rounded corner, name,
+-- distance, tool/bomb label and an info label. The original builder is VM
+-- bytecode; every field name below is observed in the recovered render code.
+function Esp.CreateRecord(plr)
+    local container = Instance.new("Frame")
+    container.Name = "ESP_" .. plr.Name
+    container.BackgroundTransparency = 1
+    container.AnchorPoint = Vector2.new(0.5, 0.5)
+    container.BorderSizePixel = 0
+
+    local fill = Instance.new("Frame")
+    fill.Name = "Fill"
+    fill.BackgroundTransparency = 0.7
+    fill.BorderSizePixel = 0
+    fill.Size = UDim2.fromScale(1, 1)
+    fill.Parent = container
+
+    local round = Instance.new("UICorner")
+    round.Name = "Round"
+    round.CornerRadius = UDim.new(0, 0)
+    round.Parent = container
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Name = "Stroke"
+    stroke.Enabled = true
+    stroke.Thickness = 1.5
+    stroke.Parent = container
+
+    local glowOuter = Instance.new("Frame")
+    glowOuter.Name = "GlowOuter"
+    glowOuter.BackgroundTransparency = 1
+    glowOuter.Visible = false
+    glowOuter.BorderSizePixel = 0
+    glowOuter.Size = UDim2.fromScale(1, 1)
+    glowOuter.Parent = container
+    local glowOuterStroke = Instance.new("UIStroke")
+    glowOuterStroke.Name = "GlowOuterStroke"
+    glowOuterStroke.Thickness = 4
+    glowOuterStroke.Transparency = 0.7
+    glowOuterStroke.Parent = glowOuter
+
+    local glowInner = Instance.new("Frame")
+    glowInner.Name = "GlowInner"
+    glowInner.BackgroundTransparency = 1
+    glowInner.Visible = false
+    glowInner.BorderSizePixel = 0
+    glowInner.Size = UDim2.fromScale(1, 1)
+    glowInner.Parent = container
+    local glowInnerStroke = Instance.new("UIStroke")
+    glowInnerStroke.Name = "GlowInnerStroke"
+    glowInnerStroke.Thickness = 2
+    glowInnerStroke.Transparency = 0.4
+    glowInnerStroke.Parent = glowInner
+
+    local gradient = Instance.new("UIGradient")
+    gradient.Name = "Gradient"
+    gradient.Parent = fill
+
+    local corners = {}
+    for i = 1, 8 do
+        local c = Instance.new("Frame")
+        c.Name = "Corner" .. i
+        c.BorderSizePixel = 0
+        c.Visible = false
+        c.Parent = container
+        corners[i] = c
+    end
+
+    local name = Instance.new("TextLabel")
+    name.Name = "Name"
+    name.BackgroundTransparency = 1
+    name.AnchorPoint = Vector2.new(0.5, 1)
+    name.Position = UDim2.new(0.5, 0, 0, -3)
+    name.Size = UDim2.new(2, 0, 0, 14)
+    name.Font = Enum.Font.GothamMedium
+    name.TextSize = 13
+    name.Text = ""
+    name.Parent = container
+
+    local distLabel = Instance.new("TextLabel")
+    distLabel.Name = "DistLabel"
+    distLabel.BackgroundTransparency = 1
+    distLabel.AnchorPoint = Vector2.new(0.5, 1)
+    distLabel.Position = UDim2.new(0.5, 0, 0, -3)
+    distLabel.Size = UDim2.new(2, 0, 0, 12)
+    distLabel.Font = Enum.Font.Gotham
+    distLabel.TextSize = 11
+    distLabel.Text = ""
+    distLabel.Parent = container
+
+    local toolLabel = Instance.new("TextLabel")
+    toolLabel.Name = "ToolLabel"
+    toolLabel.BackgroundTransparency = 1
+    toolLabel.AnchorPoint = Vector2.new(0.5, 0)
+    toolLabel.Position = UDim2.new(0.5, 0, 1, 2)
+    toolLabel.Size = UDim2.new(2, 0, 0, 14)
+    toolLabel.Font = Enum.Font.GothamMedium
+    toolLabel.TextSize = 12
+    toolLabel.Text = ""
+    toolLabel.Parent = container
+
+    local bombIcon = Instance.new("TextLabel")
+    bombIcon.Name = "BombIcon"
+    bombIcon.BackgroundTransparency = 1
+    bombIcon.Visible = false
+    bombIcon.Size = UDim2.new(0, 14, 0, 14)
+    bombIcon.Font = Enum.Font.GothamBold
+    bombIcon.TextSize = 12
+    bombIcon.Text = "B"
+    bombIcon.Parent = toolLabel
+
+    local infoLabel = Instance.new("Frame")
+    infoLabel.Name = "InfoLabel"
+    infoLabel.BackgroundTransparency = 1
+    infoLabel.Visible = false
+    infoLabel.AnchorPoint = Vector2.new(0.5, 0)
+    infoLabel.Position = UDim2.new(0.5, 0, 1, 18)
+    infoLabel.Size = UDim2.new(2, 0, 0, 16)
+    infoLabel.Parent = container
+
+    local rec = {
+        container = container,
+        fill = fill,
+        round = round,
+        stroke = stroke,
+        glowOuter = glowOuter,
+        glowInner = glowInner,
+        glowOuterStroke = glowOuterStroke,
+        glowInnerStroke = glowInnerStroke,
+        gradient = gradient,
+        corners = corners,
+        name = name,
+        distLabel = distLabel,
+        toolLabel = toolLabel,
+        infoLabel = infoLabel,
+        lastChar = nil,
+        lastRoot = nil,
+    }
+    container.Parent = Esp.ScreenGui
+    return rec
+end
+
+-- [reconstructed] destroys one player's record (the cleanup half of the
+-- recovered accessor closure @0,129030).
+function Esp.DestroyRecord(rec)
+    if rec and rec.container then
+        pcall(function()
+            rec.container:Destroy()
+        end)
+    end
+end
+
+-- [recovered] closure @0,129030 -- accessor for a player's ESP record;
+-- rebuilds the record whenever the character changed or is gone.
+function Esp.EnsurePart(plr)
+    local char = plr.Character
+    if not char then
+        Esp.Remove(plr)
+        return nil
+    end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then
+        Esp.Remove(plr)
+        return nil
+    end
+    local rec = Esp.Parts[plr]
+    if rec then
+        if rec.lastChar == char then
+            return rec
+        end
+    end
+    Esp.Remove(plr)
+    rec = Esp.CreateRecord(plr)
+    Esp.Parts[plr] = rec
+    return rec
+end
+
+-- [reconstructed] removes a player's record and container.
+function Esp.Remove(plr)
+    local rec = Esp.Parts[plr]
+    if rec then
+        Esp.DestroyRecord(rec)
+        Esp.Parts[plr] = nil
+    end
+end
+
+-- [recovered] closure @0,145922 -- projects one player onto the screen and
+-- updates the target box / name / distance / tool-bomb fields of its record.
+function Esp.UpdateBox(rec, plr, char, camera, camPos, _viewport, projFactor, now)
+    if plr then
+        if char then
+            if not char.Parent then
+                rec.tShow = false
+                return false
+            end
+        else
+            rec.tShow = false
+            return false
+        end
+    else
+        if rec then
+            rec.tShow = false
+        end
+        return false
+    end
+    local root = rec.lastRoot
+    if (rec.lastChar ~= char) or not root or (root.Parent == nil) then
+        root = char:FindFirstChild("HumanoidRootPart")
+        rec.lastChar = char
+        rec.lastRoot = root
+    end
+    if not root then
+        rec.tShow = false
+        return false
+    end
+    local worldPos = root.Position
+    local sp, onScreen = camera:WorldToViewportPoint(worldPos)
+    if onScreen then
+        if sp.Z <= 0 then
+            rec.tShow = false
+            return true
+        end
+    else
+        rec.tShow = false
+        return true
+    end
+    local dist = (camPos - worldPos).Magnitude
+    if dist > Esp.MaxDistance then
+        rec.tShow = false
+        return true
+    elseif dist < 0.5 then
+        rec.tShow = false
+        return true
+    end
+    local boxH = ((Esp.BaseBoxSize * (Config.Visuals.BoxScale or 1)) / dist) * projFactor
+    if boxH < 2 then
+        rec.tShow = false
+        return true
+    end
+    local boxW = boxH / 2
+    local tx, ty = sp.X - (boxW / 2), sp.Y - (boxH / 2)
+    if not rec.cx then
+        rec.cx = tx
+        rec.cy = ty
+        rec.cw = boxW
+        rec.ch = boxH
+    end
+    rec.tx = tx
+    rec.ty = ty
+    rec.tw = boxW
+    rec.th = boxH
+    rec.tShow = true
+    rec.tGlow = Config.Visuals.GlowEnabled
+    rec.tStyle = Config.Visuals.BoxStyle
+    rec.tNameVisible = Config.Visuals.Nametags or false
+    local vanished = (((plr and Config.VanishUsers) and Config.VanishUsers[plr]) and true) or false
+    local aliasCfg = Config.NickHider
+    local alias = ((((aliasCfg and aliasCfg.Enabled) and (aliasCfg.OtherAlias ~= "")) and (plr ~= LocalPlayer)) and aliasCfg.OtherAlias) or nil
+    if (rec.tNamePlayer ~= plr) or (rec.tNameVanish ~= vanished) or (rec.tNameAlias ~= alias) then
+        rec.tNamePlayer = plr
+        rec.tNameVanish = vanished
+        rec.tNameAlias = alias
+        rec.tNameText = ((vanished and "[VANISH USER] ") or "")
+            .. (alias or (((plr and plr.DisplayName) or "?")
+                .. (((plr and (plr.Name ~= plr.DisplayName)) and (" (@" .. (plr.Name .. ")"))) or "")))
+    end
+    rec.tDistVisible = Config.Visuals.Distance or false
+    rec.tDistUnderName = Config.Visuals.Nametags or false
+    if Config.Visuals.Distance then
+        local d = math.floor(dist + 0.5)
+        if rec.tDistInt ~= d then
+            rec.tDistInt = d
+            rec.tDistText = d .. " studs"
+        end
+    end
+    local t0, fields = now, Config.Visuals.InfoFields
+    if (t0 - (rec.tToolT or 0)) > (((fields and fields["Bomb Timer"]) and 0.1) or 0.5) then
+        rec.tToolT = t0
+        local tool = Config.Visuals.ToolText and char:FindFirstChildOfClass("Tool")
+        local isBomb = tool and (tool.Name:lower():find("bomb", 1, true) ~= nil)
+        local toolName = ((tool and not isBomb) and tool.Name) or ""
+        rec.tInfoText = (plr and PlayerInfo(plr)) or ""
+        rec.tToolText = toolName
+        rec.tBomb = isBomb
+        rec.tToolVisible = isBomb or (toolName ~= "")
+    end
+    return true
+end
+
+-- [recovered] closure @0,760337 -- applies the colour / fill style of one box
+-- record (gradient, outline stroke, glow strokes, corner colours).
+function Esp.ApplyStyle(rec, color, fillAlpha)
+    if not rec then
+        return
+    end
+    if rec.gradientColor ~= color then
+        rec.gradientColor = color
+        local lighter = Color3.new(color.R + ((1 - color.R) * 0.45), color.G + ((1 - color.G) * 0.45), color.B + ((1 - color.B) * 0.45))
+        local outline = Config.Visuals.OutlineColor or VIOLET
+        rec.gradient.Color = ColorSequence.new(lighter, color)
+        rec.stroke.Color = outline
+        rec.glowInnerStroke.Color = color
+        rec.glowOuterStroke.Color = outline
+        for i = 1, 8 do
+            rec.corners[i].BackgroundColor3 = outline
+        end
+        rec.distLabel.TextColor3 = lighter
+    end
+    if fillAlpha then
+        rec.fill.BackgroundTransparency = ((Config.Visuals.BoxStyle == "Outline") and 1) or math.clamp(fillAlpha, 0.05, 1)
+    end
+end
+
+-- [recovered] closure @0,986478 -- renders every box record: smoothed box
+-- motion, glow, corner brackets, rounded corners, name / distance / tool /
+-- bomb icon / info label visibility and text updates.
+function Esp.Render(dt)
+    local glowSize = Config.Visuals.GlowSize or 11
+    local half, floor, parts = math.floor(glowSize * 0.5), math.floor, Esp.Parts
+    for plr, rec in pairs(parts) do
+        local container = rec.container
+        if (rec.tShow and rec.tx) and rec.cx then
+            local tx, ty, tw, th = rec.tx, rec.ty, rec.tw, rec.th
+            if math.abs(tx - rec.cx) > 500 then
+                rec.cx, rec.cy, rec.cw, rec.ch = tx, ty, tw, th
+            elseif math.abs(ty - rec.cy) > 500 then
+                rec.cx, rec.cy, rec.cw, rec.ch = tx, ty, tw, th
+            else
+                local jump = math.max(math.abs(tx - rec.cx), math.abs(ty - rec.cy)) / math.max(th, 8)
+                local lerp = 1 - math.exp(-((dt or 0.016) * (35 + (jump * 150))))
+                rec.cx = rec.cx + ((tx - rec.cx) * lerp)
+                rec.cy = rec.cy + ((ty - rec.cy) * lerp)
+                rec.cw = rec.cw + ((tw - rec.cw) * lerp)
+                rec.ch = rec.ch + ((th - rec.ch) * lerp)
+            end
+            local wx, wy, ww, wh = floor(rec.cx + 0.5), floor(rec.cy + 0.5), floor(rec.cw + 0.5), floor(rec.ch + 0.5)
+            if (rec.wx ~= wx) or (rec.wy ~= wy) then
+                rec.wx = wx
+                rec.wy = wy
+                container.Position = UDim2.fromOffset(wx, wy)
+            end
+            if (rec.ww ~= ww) or (rec.wh ~= wh) then
+                rec.ww = ww
+                rec.wh = wh
+                container.Size = UDim2.fromOffset(ww, wh)
+            end
+            if not container.Visible then
+                container.Visible = true
+            end
+            local glowOn = (rec.tGlow and true) or false
+            if rec.wGlowOn ~= glowOn then
+                rec.wGlowOn = glowOn
+                rec.glowInner.Visible = glowOn
+                rec.glowOuter.Visible = glowOn
+            end
+            if glowOn then
+                if rec.wPadO ~= glowSize then
+                    rec.wPadO = glowSize
+                    rec.glowOuter.Position = UDim2.fromOffset(-glowSize, -glowSize)
+                    rec.glowOuter.Size = UDim2.new(1, glowSize * 2, 1, glowSize * 2)
+                    rec.glowInner.Position = UDim2.fromOffset(-half, -half)
+                    rec.glowInner.Size = UDim2.new(1, half * 2, 1, half * 2)
+                end
+            end
+            local style = rec.tStyle
+            local isCorners = style == "Corners"
+            if rec.wStyle ~= style then
+                rec.wStyle = style
+                rec.stroke.Enabled = (style ~= "Corners") and (style ~= "Filled")
+                for i = 1, 8 do
+                    rec.corners[i].Visible = isCorners
+                end
+                rec.round.CornerRadius = UDim.new(0, ((style == "Rounded") and 8) or 0)
+            end
+            if isCorners then
+                local len = floor(math.clamp(wh * 0.22, 6, 24) + 0.5)
+                if rec.wCL ~= len then
+                    rec.wCL = len
+                    local cs = rec.corners
+                    for i = 1, 8, 2 do
+                        cs[i].Size = UDim2.fromOffset(len, 2)
+                        cs[i + 1].Size = UDim2.fromOffset(2, len)
+                    end
+                end
+            end
+            local nameOn = (rec.tNameVisible and true) or false
+            if nameOn then
+                if rec.tNameText then
+                    if rec.name.Text ~= rec.tNameText then
+                        rec.name.Text = rec.tNameText
+                    end
+                end
+            end
+            if rec.wNameOn ~= nameOn then
+                rec.wNameOn = nameOn
+                rec.name.Visible = nameOn
+            end
+            local distOn = (rec.tDistVisible and true) or false
+            if distOn then
+                if rec.tDistText then
+                    if rec.distLabel.Text ~= rec.tDistText then
+                        rec.distLabel.Text = rec.tDistText
+                    end
+                end
+                local under = (rec.tDistUnderName and true) or false
+                if rec.wDistUnder ~= under then
+                    rec.wDistUnder = under
+                    rec.distLabel.Position = UDim2.new(0.5, 0, 0, (under and -21) or -3)
+                end
+            end
+            if rec.wDistOn ~= distOn then
+                rec.wDistOn = distOn
+                rec.distLabel.Visible = distOn
+            end
+            local toolOn = (rec.tToolVisible and true) or false
+            if toolOn then
+                if rec.tToolText then
+                    if rec.toolLabel.Text ~= rec.tToolText then
+                        rec.toolLabel.Text = rec.tToolText
+                    end
+                end
+            end
+            local icon = rec.toolLabel:FindFirstChild("BombIcon")
+            if icon then
+                if icon.Visible ~= (rec.tBomb == true) then
+                    icon.Visible = rec.tBomb == true
+                end
+            end
+            local info = rec.wInfoLabel or container:FindFirstChild("InfoLabel")
+            rec.wInfoLabel = info
+            local infoText = rec.tInfoText or ""
+            if info then
+                if rec.wInfoText ~= infoText then
+                    rec.wInfoText = infoText
+                    BuildInfoRows(info, infoText)
+                    info.Visible = infoText ~= ""
+                end
+            end
+            if rec.wToolOn ~= toolOn then
+                rec.wToolOn = toolOn
+                rec.toolLabel.Visible = toolOn
+            end
+        elseif container.Visible then
+            container.Visible = false
+        end
+    end
+end
+
+-- [recovered] closure @0,520290 -- ESP frame step: throttled viewport update
+-- (UpdateBox per player) and throttled render pass.
+function Esp.Step()
+    Config.Visuals.LastESPFrame = tick()
+    local camera = Workspace.CurrentCamera
+    if camera then
+        local interval = Esp.ViewportInterval
+        local now = tick()
+        if (interval == 0) or ((now - Esp.State.LastViewportUpdate) >= (interval * 0.85)) then
+            Esp.State.LastViewportUpdate = now
+            local vp = camera.ViewportSize
+            local projFactor = (vp.Y * 0.5) / math.tan(math.rad(camera.FieldOfView) * 0.5)
+            local camPos = camera.CFrame.Position
+            for plr, rec in pairs(Esp.Parts) do
+                if not Esp.UpdateBox(rec, plr, plr.Character, camera, camPos, vp, projFactor, now) then
+                    rec.tShow = false
+                    if not plr.Parent then
+                        Esp.Remove(plr)
+                    end
+                end
+            end
+        end
+    end
+    local now = tick()
+    if (now - Esp.State.LastRender) < Esp.RenderInterval then
+        return
+    end
+    Esp.State.LastRender = now
+    Esp.Render()
+end
+
+-- [recovered] closure @0,895003 -- main visuals step: self transparency,
+-- arena sync (re-hides boxes on arena change), per-player ESP + chams, and
+-- cleanup of records for players that left.
+function Esp.StepPlayers()
+    local vis = Config.Visuals
+    if vis.SelfEnabled then
+        Esp.SelfTransparencyStep()
+    else
+        Esp.ResetSelfTransparency()
+    end
+    if not vis.Enabled then
+        if not vis.ChamsEnabled then
+            return
+        end
+    end
+    local myChar = LocalPlayer.Character
+    local myRoot = GetRoot(myChar)
+    if not myChar or not myRoot then
+        return
+    end
+    local now = tick()
+    if (now - Config.AutoBomb.ArenaCacheTime) > Config.AutoBomb.ArenaRefreshInterval then
+        Arena.RebuildArenaCacheStep()
+    end
+    local myPos = myRoot.Position
+    local cachePos, far = Arena.MyState.pos, true
+    if cachePos then
+        local ox, oy, oz = myPos.X - cachePos.X, myPos.Y - cachePos.Y, myPos.Z - cachePos.Z
+        far = (((ox * ox) + (oy * oy)) + (oz * oz)) >= Arena.RangeSq
+    end
+    if far or (Arena.MyState.gen ~= Arena.Gen.value) then
+        Arena.MyState.arena = Arena.GetArenaAtPosition(myRoot)
+        Arena.MyState.t = now
+        Arena.MyState.pos = myPos
+        Arena.MyState.gen = Arena.Gen.value
+    end
+    local myArena = Arena.MyState.arena
+    if vis.LastMyArena ~= myArena then
+        vis.LastMyArena = myArena
+        for plr in pairs(Esp.Parts) do
+            if Esp.Parts[plr] then
+                Esp.Remove(plr)
+            end
+        end
+        Arena.RebuildArenaCache()
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+        local char = plr.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hide = not (char and root)
+        if not hide then
+            local offset = root.Position - myPos
+            hide = offset:Dot(offset) > Esp.MaxDistance * Esp.MaxDistance
+        end
+        if not hide then
+            local rec = char and HitboxModule.GetBodyRecord(char)
+            local enemyArena = rec and Arena.GetArenaOfCached(rec, root, now)
+            hide = (((((hide or not rec) or (not rec.humanoid or rec.humanoid.Health <= 0)) or ((Config.Visuals.TeamCheck ~= false) and Arena.IsTeammate(plr, rec, now))) or (myArena == nil)) or (enemyArena ~= myArena))
+        end
+        if hide then
+            local rec = Esp.Parts[plr]
+            if rec then
+                rec.tShow = false
+            end
+            ChamsRemove(char)
+        else
+            if vis.Enabled then
+                local rec = Esp.EnsurePart(plr)
+                if rec then
+                    Esp.ApplyStyle(rec, vis.FillColor, vis.FillTransparency)
+                end
+            else
+                local rec = Esp.Parts[plr]
+                if rec then
+                    rec.tShow = false
+                end
+            end
+            if vis.ChamsEnabled then
+                ChamsApply(char)
+            else
+                ChamsRemove(char)
+            end
+        end
+        end -- not LocalPlayer
+    end
+    for plr in pairs(Esp.Parts) do
+        if not plr.Parent then
+            Esp.Remove(plr)
+        end
+    end
+    for char in pairs(Config.Visuals.Chams) do
+        if not char.Parent then
+            ChamsRemove(char)
+        end
+    end
+end
+
+-- [recovered] closure @0,164780 -- self transparency: dims the local
+-- character (LocalTransparencyModifier) with change watchers.
+function Esp.SelfTransparencyStep()
+    local now = os.clock()
+    if (now - (Config.Visuals.SelfTransLast or 0)) < 0.016666666666666666 then
+        return
+    end
+    Config.Visuals.SelfTransLast = now
+    local char = LocalPlayer.Character
+    if not char then
+        return
+    end
+    if (Config.Visuals.SelfTransChar ~= char) or Config.Visuals.SelfTransDirty then
+        Config.Visuals.SelfTransChar = char
+        Config.Visuals.SelfTransDirty = false
+        local parts = {}
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                if obj.Name ~= "HumanoidRootPart" then
+                    parts[#parts + 1] = obj
+                end
+            end
+        end
+        Config.Visuals.SelfTransParts = parts
+        if Config.Visuals.SelfTransWatchers then
+            for _, conn in ipairs(Config.Visuals.SelfTransWatchers) do
+                pcall(function()
+                    conn:Disconnect()
+                end)
+            end
+        end
+        local watchers = {}
+        local function markDirty()
+            Config.Visuals.SelfTransDirty = true
+        end
+        watchers[#watchers + 1] = char.ChildAdded:Connect(markDirty)
+        watchers[#watchers + 1] = char.ChildRemoved:Connect(markDirty)
+        Config.Visuals.SelfTransWatchers = watchers
+    end
+    local alpha = 1 - math.clamp(Config.Visuals.SelfOpacity or 1, 0, 1)
+    local parts = Config.Visuals.SelfTransParts
+    for i = 1, #parts do
+        parts[i].LocalTransparencyModifier = alpha
+    end
+end
+
+-- [recovered] closure @0,964495 -- resets the local character's first-person
+-- transparency to fully visible.
+function Esp.ResetSelfTransparency()
+    local char = LocalPlayer.Character
+    if not char then
+        return
+    end
+    for _, obj in ipairs(char:GetDescendants()) do
+        if obj:IsA("BasePart") then
+            obj.LocalTransparencyModifier = 0
+        end
+    end
+end
+
+-- =========================================================================
+-- NickHider  (GUI text rewriting)
+-- =========================================================================
+
+local Nick = {}
+Nick.State = { OwnGuis = {}, Originals = {}, TextConns = {}, ScanLog = {} }
+
+-- [reconstructed] tiny helpers observed at the NickHider call sites:
+-- read the label text, get the replacement list, gsub one rule, log a change.
+local function ReadLabelText(label)
+    local ok, text = pcall(function()
+        return label.Text
+    end)
+    if ok and type(text) == "string" and text ~= "" then
+        return text
+    end
+    return nil
+end
+
+local function GetReplacements()
+    return Config.NickHider.Replacements
+end
+
+local function GsubRule(text, from, to)
+    local out = text:gsub(from, (to:gsub("%%", "%%%%")))
+    return out
+end
+
+local function LogChange(label, original, replaced)
+    Nick.State.ScanLog[label] = { original = original, replaced = replaced }
+end
+
+-- [recovered] closure @0,223230 -- scans one TextLabel; skips own GUIs and
+-- vanish GUIs, applies every replacement rule, remembers originals and
+-- watches for text changes.
+function Nick.ScanLabel(label, listOverride)
+    if not Config.NickHider.Enabled then
+        return
+    end
+    local gui = label:FindFirstAncestorOfClass("ScreenGui")
+    if gui then
+        if Nick.State.OwnGuis[gui] then
+            return
+        elseif string.sub(gui.Name, 1, 6) == "Vanish" then
+            return
+        end
+    end
+    local text = ReadLabelText(label)
+    if not text then
+        return
+    end
+    local list = listOverride or GetReplacements()
+    local changed = false
+    for i = 1, #list do
+        if string.find(text, list[i][1], 1, true) then
+            changed = true
+            break
+        end
+    end
+    if not changed then
+        return
+    end
+    if Nick.State.Originals[label] == nil then
+        Nick.State.Originals[label] = text
+        local ok, conn = pcall(function()
+            return label:GetPropertyChangedSignal("Text"):Connect(function()
+                Nick.Restore(label)
+            end)
+        end)
+        if ok and conn then
+            Nick.State.TextConns[label] = conn
+        end
+    end
+    local replaced = text
+    local n = #list
+    for i = 1, n do
+        replaced = GsubRule(replaced, list[i][1], list[i][2])
+    end
+    if replaced ~= text then
+        pcall(function()
+            label.Text = replaced
+        end)
+        LogChange(label, text, replaced)
+    end
+end
+
+-- [recovered] closure @0,223715 -- the TextChanged handler body used above
+-- (restores the original text so the next scan re-applies the rules).
+function Nick.Restore(label)
+    Nick.State.Originals[label] = nil
+end
+
+-- [reconstructed] scans the PlayerGui tree (the driver loop that feeds
+-- ScanLabel lived in VM bytecode).
+function Nick.ScanAll()
+    if not Config.NickHider.Enabled then
+        return
+    end
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then
+        return
+    end
+    for _, obj in ipairs(playerGui:GetDescendants()) do
+        if obj:IsA("TextLabel") then
+            Nick.ScanLabel(obj)
+        end
+    end
+end
+
+-- =========================================================================
+-- Vanish suite
+-- =========================================================================
+
+local Vanish = {}
+Vanish.Tracked = {}    -- [part] = true  (parts pushed out of collision)
+Vanish.Records = {}    -- [character] = per-target vanish record
+Vanish.Nocollide = {
+    assertT = 0,
+    assertInterval = 0.5,   -- [estimated]
+    snapshot = nil,
+    snapT = 0,
+    range = 6,              -- [estimated]
+    prevDisp = nil,
+    snapMaxAge = 2,         -- [estimated]
+    snapSpeedSq = 2500,     -- [estimated]
+}
+Vanish.Climb = { T = 0, Interval = 0.1, Reach = 2, Allowed = nil }
+
+-- [reconstructed] per-target record; fields match the recovered maintainer
+-- (Enabled, Body, Parts, PartsOf, PartsDirty, PartsConns, Watch, Saved,
+-- Groups, Apply).
+function Vanish.EnsureRecord(char)
+    local rec = Vanish.Records[char]
+    if not rec then
+        rec = {
+            Enabled = false,
+            Body = nil,
+            Parts = {},
+            PartsOf = nil,
+            PartsDirty = true,
+            PartsConns = nil,
+            Watch = {},
+            Saved = {},
+            Groups = {},
+        }
+        rec.Apply = function(part)
+            -- [reconstructed] keeps a part out of collision while vanished
+            local snap = HitboxModule.OrigSize[part]
+            if not snap then
+                snap = {}
+                snap.Size = part.Size
+                snap.Transparency = part.Transparency
+                snap.CanCollide = part.CanCollide
+                snap.Massless = part.Massless
+                snap.CollisionGroup = part.CollisionGroup
+                HitboxModule.OrigSize[part] = snap
+            end
+            if part.CanCollide then
+                part.CanCollide = false
+            end
+            Vanish.Tracked[part] = true
+        end
+        Vanish.Records[char] = rec
+    end
+    return rec
+end
+
+-- [recovered] closure @0,245144 -- maintains the part list of a vanished
+-- target: caches BaseParts, watches CanCollide/CollisionGroup changes, drops
+-- destroyed entries and re-applies every frame.
+function Vanish.MaintainParts(rec)
+    if Config.ShuttingDown then
+        return
+    elseif not rec.Enabled then
+        return
+    end
+    local body = rec.Body or GetBody()
+    if not body then
+        return
+    end
+    if (rec.PartsOf ~= body) or rec.PartsDirty then
+        if rec.PartsConns then
+            for _, conn in ipairs(rec.PartsConns) do
+                conn:Disconnect()
+            end
+        end
+        local function markDirty()
+            rec.PartsDirty = true
+        end
+        rec.PartsConns = { body.DescendantAdded:Connect(markDirty), body.DescendantRemoving:Connect(markDirty) }
+        local parts = {}
+        for _, obj in ipairs(body:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                parts[#parts + 1] = obj
+            end
+        end
+        rec.Parts = parts
+        rec.PartsOf = body
+        rec.PartsDirty = false
+        for part, conns in pairs(rec.Watch) do
+            if not part.Parent then
+                for _, conn in ipairs(conns) do
+                    conn:Disconnect()
+                end
+                rec.Watch[part] = nil
+            end
+        end
+        for part in pairs(rec.Saved) do
+            if not part.Parent then
+                rec.Saved[part] = nil
+            end
+        end
+        for part in pairs(rec.Groups) do
+            if not part.Parent then
+                rec.Groups[part] = nil
+            end
+        end
+    end
+    local parts = rec.Parts
+    local count = #parts
+    for i = 1, count do
+        local part = parts[i]
+        rec.Apply(part)
+        if not rec.Watch[part] then
+            local function reapply()
+                if rec.Enabled then
+                    rec.Apply(part)
+                end
+            end
+            rec.Watch[part] = {
+                part:GetPropertyChangedSignal("CanCollide"):Connect(reapply),
+                part:GetPropertyChangedSignal("CollisionGroup"):Connect(reapply),
+            }
+        end
+    end
+end
+
+-- [recovered] closure @0,415304 -- keeps nearby tracked parts out of
+-- collision and re-asserts their target size when the game restores them.
+function Vanish.NocollideStep()
+    if not next(Vanish.Tracked) then
+        return
+    end
+    local now = tick()
+    local st = Vanish.Nocollide
+    local doAssert = (now - st.assertT) >= st.assertInterval
+    if doAssert then
+        st.assertT = now
+    end
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root then
+        st.snapshot = root.CFrame
+        st.snapT = now
+        local origin, range = root.Position, st.range
+        for part in pairs(Vanish.Tracked) do
+            if part.Parent then
+                local size, offset = part.Size, part.Position - origin
+                local reach = range + (size.X * 0.5)
+                if offset:Dot(offset) <= (reach * reach) then
+                    if part.CanCollide then
+                        part.CanCollide = false
+                    end
+                    if part.CollisionGroup ~= Vanish.CollisionGroup then
+                        pcall(function()
+                            part.CollisionGroup = Vanish.CollisionGroup
+                        end)
+                    end
+                    if doAssert then
+                        local snap = HitboxModule.OrigSize[part]
+                        local target = snap and snap.Target
+                        if target then
+                            if size ~= target then
+                                part.Size = target
+                            end
+                        end
+                        if part.Transparency ~= 1 then
+                            part.Transparency = 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- [recovered] closure @0,431180 -- creates the anchored ghost clone of a part
+-- (visual "true limb") in the VanishTrueLimbs folder or the camera.
+function Vanish.CreateVisual(part, snap)
+    local wasArchivable = part.Archivable
+    part.Archivable = true
+    local ghost = part:Clone()
+    part.Archivable = wasArchivable
+    for _, child in ipairs(ghost:GetChildren()) do
+        if not child:IsA("DataModelMesh") then
+            if not child:IsA("Decal") then
+                if not child:IsA("SurfaceAppearance") then
+                    child:Destroy()
+                end
+            end
+        end
+    end
+    if snap.FaceTransparency then
+        local face = ghost:FindFirstChild("face")
+        if face then
+            face.Transparency = snap.FaceTransparency
+        end
+    end
+    ghost.Size = snap.Size
+    ghost.Transparency = snap.Transparency
+    ghost.Anchored = true
+    ghost.CanCollide = false
+    ghost.CanQuery = false
+    ghost.CanTouch = false
+    ghost.Massless = true
+    ghost.CFrame = part.CFrame
+    ghost.Parent = (part.Parent and EnsureTrueLimbsFolder(part.Parent)) or Workspace.CurrentCamera
+    snap.Visual = ghost
+end
+
+-- [recovered] closure @0,522304 -- climb control: allows climbing only when
+-- no expanded part is within reach.
+function Vanish.ClimbStep()
+    local st = Vanish.Climb
+    local now = os.clock()
+    if (now - st.T) < st.Interval then
+        return
+    end
+    st.T = now
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return
+    end
+    local pos, clear = root.Position, true
+    for part in pairs(HitboxModule.ExpandedParts) do
+        if part.Parent and ((part.Position - pos).Magnitude <= (((part.Size.X * 0.5) + st.Reach) + 1)) then
+            clear = false
+            break
+        end
+    end
+    if clear ~= st.Allowed then
+        Vanish.SetClimbing(clear)
+    end
+end
+
+-- [reconstructed] SetClimbing -- referenced by the recovered climb step; the
+-- original body is VM bytecode. Humanoid.StateType climbing gate.
+function Vanish.SetClimbing(allow)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        if allow then
+            hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
+        else
+            hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
+        end
+    end
+    Vanish.Climb.Allowed = allow
+end
+
+-- [recovered] closure @0,650212 -- anti-snapback: detects the game teleporting
+-- the character back to a stale position and restores the snapshot instead.
+function Vanish.SnapbackStep()
+    local st = Vanish.Nocollide
+    if not next(Vanish.Tracked) then
+        st.prevDisp = nil
+        return
+    end
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then
+        st.prevDisp = nil
+        return
+    end
+    if (tick() - st.snapT) > st.snapMaxAge then
+        st.snapshot = nil
+        st.prevDisp = nil
+    end
+    local pos, vel = root.Position, root.AssemblyLinearVelocity
+    local speedSq, snapBack = ((vel.X * vel.X) + (vel.Y * vel.Y)) + (vel.Z * vel.Z), false
+    if speedSq > st.snapSpeedSq then
+        snapBack = true
+    else
+        local snap = st.snapshot
+        if snap then
+            local near, speed = false, math.sqrt(speedSq)
+            if speed > 40 then
+                for part in pairs(Vanish.Tracked) do
+                    if part.Parent then
+                        local reach = (part.Size.X * 0.5) + 3
+                        local delta = pos - part.Position
+                        if ((math.abs(delta.X) <= reach) and (math.abs(delta.Y) <= reach)) and (math.abs(delta.Z) <= reach) then
+                            near = true
+                            break
+                        end
+                    end
+                end
+                if near then
+                    local disp, prev = (pos - snap.Position).Magnitude, st.prevDisp
+                    if disp > 2 and ((not prev) or disp > prev * 3) then snapBack = true end
+                    st.prevDisp = disp
+                else
+                    st.prevDisp = nil
+                end
+            else
+                st.prevDisp = nil
+            end
+        end
+    end
+    if snapBack then
+        local snap = st.snapshot
+        if snap then
+            root.CFrame = snap
+        end
+        root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+        root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+        st.prevDisp = nil
+    end
+end
+
+-- =========================================================================
+-- Chams (highlight outlines on other characters)
+-- =========================================================================
+
+-- [reconstructed] the chams apply/remove helpers are VM bytecode; these are
+-- rebuilt from the call sites (Chams map keyed by character, per-part
+-- highlight objects).
+function ChamsApply(char)
+    if not (char and Config.Visuals.ChamsEnabled) then
+        return
+    end
+    local map = Config.Visuals.Chams
+    if map[char] then
+        return
+    end
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "TeamHighlight"
+    highlight.FillTransparency = 0.75
+    highlight.OutlineTransparency = 0
+    highlight.Parent = char
+    map[char] = highlight
+end
+
+function ChamsRemove(char)
+    local map = Config.Visuals.Chams
+    local highlight = map[char]
+    if highlight then
+        pcall(function()
+            highlight:Destroy()
+        end)
+        map[char] = nil
+    end
+end
+
+-- =========================================================================
+-- Player info rows (ESP InfoLabel content)
+-- =========================================================================
+
+-- [reconstructed] PlayerInfo -- called by the recovered ESP box update for
+-- the InfoLabel rows; the original is VM bytecode. Reports health and team.
+function PlayerInfo(plr)
+    local char = plr.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        return ""
+    end
+    local hp = math.floor(hum.Health + 0.5)
+    local maxhp = math.floor((hum.MaxHealth or 100) + 0.5)
+    local team = plr.Team and plr.Team.Name or ""
+    return string.format("HP %d/%d%s", hp, maxhp, (team ~= "" and (" | " .. team)) or "")
+end
+
+-- [reconstructed] BuildInfoRows -- called by the recovered render pass to
+-- fill the InfoLabel frame with one text row per info field.
+function BuildInfoRows(infoLabel, text)
+    for _, child in ipairs(infoLabel:GetChildren()) do
+        if child:IsA("TextLabel") then
+            child:Destroy()
+        end
+    end
+    if text == "" then
+        return
+    end
+    local row = Instance.new("TextLabel")
+    row.BackgroundTransparency = 1
+    row.Size = UDim2.new(1, 0, 1, 0)
+    row.Font = Enum.Font.Gotham
+    row.TextSize = 11
+    row.Text = text
+    row.Parent = infoLabel
+end
+
+-- =========================================================================
+-- Wiring (reconstructed driver loops)
+-- =========================================================================
+
+-- The recovered closures are event/frame driven; the connections themselves
+-- were built by VM bytecode and are reconstructed here.
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "VanishOwn"      -- prefix "Vanish" makes the NickHider skip it
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = game:GetService("CoreGui")
+Esp.ScreenGui = ScreenGui
+
+Config.Visuals.Chams = {}
+
+Config.AutoBomb.ArenaRefreshInterval = 2   -- [estimated]
+Vanish.CollisionGroup = "VanishParts"      -- [estimated]
+
+pcall(function()
+    game:GetService("PhysicsService"):RegisterCollisionGroup(Vanish.CollisionGroup)
+end)
+
+track(RunService.RenderStepped:Connect(function()
+    if not running then return end
+    Esp.StepPlayers()
+    Esp.Step()
+end))
+
+track(RunService.Heartbeat:Connect(function()
+    if not running then return end
+    PingMonitor()
+    if Config.TpWalk.Enabled then
+        TpWalk.State.Budget = 16
+        TpWalk.Step()
+    else
+        TpWalk.State.Budget = 16
+    end
+    -- Combat Hitbox worker below owns limb expansion.
+    for _, rec in pairs(Vanish.Records) do
+        if rec.Enabled then
+            Vanish.MaintainParts(rec)
+        end
+    end
+    Vanish.NocollideStep()
+    Vanish.SnapbackStep()
+    Vanish.ClimbStep()
+    Nick.ScanAll()
+end))
+
+track(Players.PlayerRemoving:Connect(function(plr)
+    Esp.Remove(plr)
+end))
+
+local API = {}
+
+function API.ToggleTpWalk(state)
+    Config.TpWalk.Enabled = (state == nil) or (state == true)
+    Notify("Timebomb Duels", "TpWalk " .. (Config.TpWalk.Enabled and "enabled" or "disabled"), 3)
+end
+
+function API.ToggleHitbox(state)
+    Config.Hitbox.Enabled = (state == nil) or (state == true)
+    if not Config.Hitbox.Enabled then
+        for part in pairs(HitboxModule.ExpandedParts) do
+            HitboxModule.RestorePart(part)
+        end
+    end
+    Notify("Timebomb Duels", "Hitbox " .. (Config.Hitbox.Enabled and "enabled" or "disabled"), 3)
+end
+
+function API.ToggleESP(state)
+    Config.Visuals.Enabled = (state == nil) or (state == true)
+    if not Config.Visuals.Enabled then
+        for plr in pairs(Esp.Parts) do
+            Esp.Remove(plr)
+        end
+    end
+    Notify("Timebomb Duels", "ESP " .. (Config.Visuals.Enabled and "enabled" or "disabled"), 3)
+end
+
+function API.ToggleChams(state)
+    Config.Visuals.ChamsEnabled = (state == nil) or (state == true)
+    if not Config.Visuals.ChamsEnabled then
+        for char in pairs(Config.Visuals.Chams) do
+            ChamsRemove(char)
+        end
+    end
+end
+
+function API.ToggleNickHider(state)
+    Config.NickHider.Enabled = (state == nil) or (state == true)
+    if not Config.NickHider.Enabled then
+        for label, original in pairs(Nick.State.Originals) do
+            pcall(function()
+                label.Text = original
+            end)
+            Nick.Restore(label)
+        end
+    end
+end
+
+function API.Shutdown()
+    if not running then return end
+    running = false
+    Config.ShuttingDown = true
+    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+    for _, conn in ipairs(Config.Visuals.SelfTransWatchers or {}) do pcall(function() conn:Disconnect() end) end
+    for _, conn in pairs(Nick.State.TextConns) do pcall(function() conn:Disconnect() end) end
+    for _, rec in pairs(Vanish.Records) do
+        for _, conn in ipairs(rec.PartsConns or {}) do pcall(function() conn:Disconnect() end) end
+        for _, list in pairs(rec.Watch or {}) do
+            for _, conn in ipairs(list) do pcall(function() conn:Disconnect() end) end
+        end
+    end
+    for part in pairs(HitboxModule.ExpandedParts) do
+        HitboxModule.RestorePart(part)
+    end
+    for char in pairs(Vanish.Records) do
+        local rec = Vanish.Records[char]
+        rec.Enabled = false
+        for part in pairs(Vanish.Tracked) do
+            HitboxModule.RestorePart(part)
+        end
+        Vanish.Records[char] = nil
+    end
+    for plr in pairs(Esp.Parts) do
+        Esp.Remove(plr)
+    end
+    for char in pairs(Config.Visuals.Chams) do
+        ChamsRemove(char)
+    end
+    ScreenGui:Destroy()
+end
+
+Config.API = API
+
+
+-- Public UI: controls only recovered features from the supplied file.
+local window = Khub:CreateWindow({
+    Title = "Khub Timebomb Public", Subtitle = "Recovered-source features",
+    Theme = "ObsidianCyber", ToggleKey = Enum.KeyCode.RightShift,
+    Intro = true, ConfigFolder = "KhubTimebombPublicConfigs", ConsoleTab = true,
+    Info = {OwnerName = "Khub", OwnerRole = "Timebomb Public", Links = {}},
+})
+local function section(tab, side, title)
+    local column = side == "Right" and tab.Right or tab.Left
+    column:CreateSection(title)
+    return column
+end
+local function toggle(col, title, flag, initial, fn, detail)
+    return col:CreateToggle({Title = title, Description = detail or "", Flag = "public_" .. flag,
+        Default = initial, Notify = true, Callback = function(v)
+            local ok, err = pcall(fn, v == true)
+            if not ok then warn("[Khub Timebomb Public] " .. title .. ": " .. tostring(err)) end
+        end})
+end
+local function slider(col, title, flag, low, high, step, initial, fn)
+    return col:CreateSlider({Title = title, Flag = "public_" .. flag, Min = low, Max = high,
+        Increment = step, Default = initial, Callback = function(v) pcall(fn, v) end})
+end
+local function choice(col, title, flag, options, initial, fn)
+    return col:CreateDropdown({Title = title, Flag = "public_" .. flag, Options = options,
+        Default = initial, Callback = function(v) pcall(fn, v) end})
+end
+-- Combat Hitbox Expander: the limb-size/visual-mesh method from the
+-- Premium Combat tab, adapted to this public script's team and arena checks.
+-- This replaces the recovered dynamic/touch-pulse hitbox, which stays off.
+local combatHB = {
+    enabled = false, factor = 2, lastTick = 0, targets = 0, parts = 0,
+    originals = {}, lastError = nil,
+    limbs = {"Left Arm", "Right Arm", "Left Leg", "Right Leg",
+        "LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm",
+        "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg"},
+}
+local function restoreCombatPart(part, old)
+    pcall(function()
+        if part and part.Parent then
+            part.Size = old.Size
+            part.CanCollide = old.CanCollide
+            part.Massless = old.Massless
+            if old.Mesh and old.Mesh.Parent then old.Mesh:Destroy() end
+        end
+    end)
+    combatHB.originals[part] = nil
+end
+local function restoreCombatHitboxes()
+    for part, old in pairs(combatHB.originals) do
+        restoreCombatPart(part, old)
+    end
+    combatHB.targets, combatHB.parts = 0, 0
+end
+API.ToggleHitbox = function(state)
+    Config.Hitbox.Enabled = false
+    combatHB.enabled = state == true
+    if not combatHB.enabled then restoreCombatHitboxes() end
+    Notify("Khub Timebomb Public", combatHB.enabled and "Combat Hitbox on" or "Combat Hitbox off", 3)
+end
+track(RunService.Heartbeat:Connect(function()
+    if not running or not combatHB.enabled then return end
+    local now = os.clock()
+    if now - combatHB.lastTick < 0.10 then return end
+    combatHB.lastTick = now
+    local ok, err = pcall(function()
+        local myChar = LocalPlayer.Character
+        local myRoot = GetRoot(myChar)
+        local myArena = myRoot and Arena.GetArenaAtPosition(myRoot)
+        if not myArena then restoreCombatHitboxes() return end
+        local keep, targets, parts = {}, 0, 0
+        local factor = combatHB.factor
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer then
+                local char = player.Character
+                local root = GetRoot(char)
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if root and hum and hum.Health > 0
+                    and Arena.GetArenaAtPosition(root) == myArena then
+                    local rec = HitboxModule.GetBodyRecord(char)
+                    if Config.Hitbox.TeamCheck == false
+                        or not Arena.IsTeammate(player, rec, now) then
+                        targets = targets + 1
+                        local torso = char:FindFirstChild("Torso") or root
+                        if torso and torso:IsA("BasePart") then
+                            local old = combatHB.originals[torso]
+                            if not old then
+                                old = {Size = torso.Size, CanCollide = torso.CanCollide,
+                                    Massless = torso.Massless}
+                                combatHB.originals[torso] = old
+                            end
+                            keep[torso] = true
+                            if torso.CanCollide then torso.CanCollide = false end
+                        end
+                        -- Premium Combat's jump fix: prevent enlarged enemy
+                        -- characters from becoming collidable stepping stones.
+                        for _, part in ipairs(char:GetChildren()) do
+                            if part:IsA("BasePart") then
+                                local old = combatHB.originals[part]
+                                if not old then
+                                    old = {Size = part.Size, CanCollide = part.CanCollide,
+                                        Massless = part.Massless}
+                                    combatHB.originals[part] = old
+                                end
+                                keep[part] = true
+                                if part.CanCollide then part.CanCollide = false end
+                            end
+                        end
+                        for _, name in ipairs(combatHB.limbs) do
+                            local limb = char:FindFirstChild(name)
+                            if limb and limb:IsA("BasePart") then
+                                local old = combatHB.originals[limb]
+                                if not old then
+                                    old = {Size = limb.Size, CanCollide = limb.CanCollide,
+                                        Massless = limb.Massless}
+                                    combatHB.originals[limb] = old
+                                end
+                                keep[limb] = true
+                                local desired = old.Size * factor
+                                if limb.Size ~= desired then limb.Size = desired end
+                                if limb.CanCollide then limb.CanCollide = false end
+                                if not limb.Massless then limb.Massless = true end
+                                if not old.Mesh or not old.Mesh.Parent then
+                                    local mesh = Instance.new("SpecialMesh")
+                                    mesh.Name = "KhubPublicVisualSizerMesh"
+                                    mesh.MeshType = Enum.MeshType.FileMesh
+                                    mesh.Parent = limb
+                                    old.Mesh = mesh
+                                end
+                                old.Mesh.Scale = Vector3.new(1 / factor, 1 / factor, 1 / factor)
+                                parts = parts + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        for part, old in pairs(combatHB.originals) do
+            if not keep[part] then restoreCombatPart(part, old) end
+        end
+        combatHB.targets, combatHB.parts = targets, parts
+    end)
+    if not ok then
+        combatHB.lastError = tostring(err)
+        if now - (combatHB.lastWarn or 0) > 5 then
+            combatHB.lastWarn = now
+            warn("[Khub Timebomb Public] Combat Hitbox: " .. tostring(err))
+        end
+    else combatHB.lastError = nil end
+end))
+local combat = window:CreateTab({Title = "Combat", Icon = "swords"})
+-- Targeting and one wallhop implementation (V1) adapted from the existing Premium script.
+-- No premium autoplay, follow, flick, or other movement features are imported.
+local autoFaceNearby, wallhopV1, wallhopBusy = false, false, false
+local function wallAhead(root)
+    local char = LocalPlayer.Character
+    if not char or not root then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {char}
+    params.IgnoreWater = true
+    local dirs = {root.CFrame.LookVector, -root.CFrame.LookVector,
+                  root.CFrame.RightVector, -root.CFrame.RightVector}
+    local pos = root.Position
+    for _, origin in ipairs({pos, pos + Vector3.new(0, 1.5, 0),
+                                  pos + Vector3.new(0, -1.2, 0)}) do
+        for _, dir in ipairs(dirs) do
+            local hit = Workspace:Raycast(origin, dir * 3.5, params)
+            if hit and hit.Instance and hit.Instance.CanCollide then return true end
+        end
+    end
+    return false
+end
+local faceAt = 0
+track(RunService.RenderStepped:Connect(function()
+    if not running or not autoFaceNearby or wallhopBusy then return end
+    local now = os.clock()
+    if now - faceAt < 0.05 then return end
+    faceAt = now
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return end
+    if wallhopV1 and wallAhead(root) then return end -- preserve V1 jump orientation
+    local myArena = Arena.GetArenaAtPosition(root)
+    if not myArena then return end
+    local closest, distance = nil, math.huge
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local other = player.Character
+            local otherRoot = other and other:FindFirstChild("HumanoidRootPart")
+            local otherHum = other and other:FindFirstChildOfClass("Humanoid")
+            if otherRoot and otherHum and otherHum.Health > 0
+                and Arena.GetArenaAtPosition(otherRoot) == myArena then
+                local rec = HitboxModule.GetBodyRecord(other)
+                local sameTeam = Config.Hitbox.TeamCheck ~= false
+                    and Arena.IsTeammate(player, rec, now)
+                if not sameTeam then
+                    local d = (root.Position - otherRoot.Position).Magnitude
+                    if d < distance then closest, distance = otherRoot, d end
+                end
+            end
+        end
+    end
+    if closest and closest.Parent then
+        local pos = root.Position
+        local flatTarget = Vector3.new(closest.Position.X, pos.Y, closest.Position.Z)
+        if (flatTarget - pos).Magnitude > 0.05 then
+            root.CFrame = CFrame.lookAt(pos, flatTarget)
+        end
+    end
+end))
+local userInput = game:GetService("UserInputService")
+local nextWallhop = 0
+track(userInput.JumpRequest:Connect(function()
+    if not running or not wallhopV1 or wallhopBusy or os.clock() < nextWallhop then return end
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 or not wallAhead(root) then return end
+    wallhopBusy = true
+    nextWallhop = os.clock() + 0.14
+    task.spawn(function()
+        local ok, err = pcall(function()
+            root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(-90), 0)
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            local velocity = root.AssemblyLinearVelocity
+            root.AssemblyLinearVelocity = Vector3.new(velocity.X, math.max(velocity.Y, 40), velocity.Z)
+            task.wait(0.04)
+            if root.Parent and LocalPlayer.Character == char then
+                root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(90), 0)
+            end
+        end)
+        wallhopBusy = false
+        if not ok then warn("[Khub Timebomb Public] Wallhop V1: " .. tostring(err)) end
+    end)
+end))
+local targetSection = section(combat, "Right", "Targeting")
+toggle(targetSection, "Auto Face Nearby", "face_nearby", false,
+    function(v) autoFaceNearby = v end,
+    "Faces the closest living opponent in your arena; skips teammates and pauses near a wallhop.")
+local hit = section(combat, "Left", "Combat Hitbox Expander")
+toggle(hit, "Hitbox Expander", "hitbox", false, API.ToggleHitbox,
+    "R6/R15 limb expansion using the Combat method. Manual only; no autoplay.")
+slider(hit, "Hitbox Size", "hitbox_size", 1, 7, 1, combatHB.factor,
+    function(v) combatHB.factor = v end)
+local hitStatus = hit:CreateLabel("Combat Hitbox: off")
+task.spawn(function()
+    while running do
+        local root = GetRoot(LocalPlayer.Character)
+        local arena = root and Arena.GetArenaAtPosition(root)
+        local text = not combatHB.enabled and "Combat Hitbox: off" or string.format(
+            "Combat Hitbox: %d target(s), %d expanded limb(s), arena %s%s",
+            combatHB.targets, combatHB.parts,
+            arena and arena.Name or "not detected",
+            combatHB.lastError and (" · error: " .. combatHB.lastError) or "")
+        pcall(function()
+            if hitStatus.Set then hitStatus:Set(text)
+            elseif hitStatus.Update then hitStatus:Update({Content = text}) end
+        end)
+        task.wait(1.5)
+    end
+end)
+local filter = section(combat, "Right", "Target safety")
+toggle(filter, "Team Check (hitbox + auto face)", "team", true,
+    function(v) Config.Hitbox.TeamCheck = v end,
+    "Skips Roblox teammates, TeamHighlight allies, and green-highlighted allies.")
+local moveTab = window:CreateTab({Title = "Movement", Icon = "move"})
+local moving = section(moveTab, "Left", "TpWalk")
+toggle(moving, "TpWalk", "tpwalk", false, API.ToggleTpWalk)
+toggle(moving, "Only with bomb", "walkbomb", false, function(v) Config.TpWalk.BombOnly = v end)
+choice(moving, "Mode", "walkmode", {"Pulse", "Bhop", "Lowhop", "Dynamic"}, Config.TpWalk.Mode,
+    function(v) Config.TpWalk.Mode = v end)
+local wallSection = section(moveTab, "Right", "Wallhop")
+toggle(wallSection, "Wallhop V1", "wallhop_v1", false,
+    function(v) wallhopV1 = v end,
+    "Press Jump near a collidable wall. Uses the V1 jump-and-rotate method only.")
+local vanishCol = section(moveTab, "Right", "Vanish / climb")
+local function setVanish(enabled)
+    local char = LocalPlayer.Character
+    if not char then return end
+    local rec = Vanish.EnsureRecord(char)
+    rec.Body = char
+    rec.Enabled = enabled
+    if not enabled then
+        for part in pairs(Vanish.Tracked) do
+            HitboxModule.RestorePart(part)
+            Vanish.Tracked[part] = nil
+        end
+        for _, list in pairs(rec.Watch) do
+            for _, conn in ipairs(list) do pcall(function() conn:Disconnect() end) end
+        end
+        rec.Watch = {}
+        if rec.PartsConns then
+            for _, conn in ipairs(rec.PartsConns) do pcall(function() conn:Disconnect() end) end
+            rec.PartsConns = nil
+        end
+        rec.PartsDirty = true
+    end
+end
+toggle(vanishCol, "Vanish own character", "vanish", false, setVanish,
+    "Recovered anti-collision and anti-snapback code; reconstructed helpers may differ from original.")
+local visTab = window:CreateTab({Title = "Visuals", Icon = "eye"})
+local espCol = section(visTab, "Left", "ESP")
+toggle(espCol, "Player ESP", "esp", true, API.ToggleESP)
+toggle(espCol, "Chams", "chams", false, API.ToggleChams)
+toggle(espCol, "Team Check (ESP)", "esp_team", true,
+    function(v) Config.Visuals.TeamCheck = v end,
+    "Hides teammates from ESP and chams; separate from the combat Team Check.")
+toggle(espCol, "Names", "names", true, function(v) Config.Visuals.Nametags = v end)
+toggle(espCol, "Distance", "distance", true, function(v) Config.Visuals.Distance = v end)
+toggle(espCol, "Tool text", "tools", true, function(v) Config.Visuals.ToolText = v end)
+toggle(espCol, "Bomb timer", "timer", true, function(v) Config.Visuals.InfoFields["Bomb Timer"] = v end)
+choice(espCol, "Box style", "boxstyle", {"Filled", "Outline", "Corners", "Rounded"},
+    Config.Visuals.BoxStyle, function(v) Config.Visuals.BoxStyle = v end)
+slider(espCol, "Box scale", "boxscale", 0.5, 2, 0.1, Config.Visuals.BoxScale,
+    function(v) Config.Visuals.BoxScale = v end)
+local appearance = section(visTab, "Right", "Appearance")
+toggle(appearance, "Glow", "glow", true, function(v) Config.Visuals.GlowEnabled = v end)
+slider(appearance, "Glow size", "glowsize", 2, 24, 1, Config.Visuals.GlowSize,
+    function(v) Config.Visuals.GlowSize = v end)
+toggle(appearance, "Self transparency", "self", false, function(v)
+    Config.Visuals.SelfEnabled = v
+    if not v then Esp.ResetSelfTransparency() end
+end)
+slider(appearance, "Self opacity %", "opacity", 0, 100, 5, Config.Visuals.SelfOpacity * 100,
+    function(v) Config.Visuals.SelfOpacity = v / 100 end)
+local other = window:CreateTab({Title = "Extras", Icon = "settings"})
+local nick = section(other, "Left", "Nickname hider")
+toggle(nick, "Nickname hider", "nick", false, API.ToggleNickHider,
+    "Rewrites matching text in PlayerGui only; define a literal replacement below.")
+local from, to = "", ""
+local function addInput(col, title, id, set)
+    local data = {Title = title, Name = title, Placeholder = title, Default = "",
+        Flag = "public_" .. id, Callback = function(v) set(tostring(v or "")) end}
+    if type(col.CreateInput) == "function" then col:CreateInput(data)
+    elseif type(col.CreateTextbox) == "function" then col:CreateTextbox(data)
+    else col:CreateParagraph({Title = title, Content = "Text input unavailable in this Khub build."}) end
+end
+addInput(nick, "Text to replace", "nickfrom", function(v) from = v end)
+addInput(nick, "Replacement text", "nickto", function(v) to = v end)
+nick:CreateButton({Title = "Add replacement", Callback = function()
+    if from ~= "" then
+        Config.NickHider.Replacements[#Config.NickHider.Replacements + 1] = {from, to}
+        Notify("Nickname hider", "Rule added for " .. from, 3)
+    end
+end})
+nick:CreateButton({Title = "Clear replacements", Callback = function()
+    table.clear(Config.NickHider.Replacements)
+    API.ToggleNickHider(false)
+end})
+local tools = section(other, "Right", "Session")
+tools:CreateParagraph({Title = "Public recovered source", Content =
+    "Only features found in the attached recovered file. Some helper bodies and constants were reconstructed or estimated; Roblox behavior is not verified."})
+tools:CreateButton({Title = "Unload", Callback = function() API.Shutdown() end})
+local originalShutdown = API.Shutdown
+API.Shutdown = function()
+    if not running then return end
+    combatHB.enabled = false
+    restoreCombatHitboxes()
+    API.ToggleNickHider(false)
+    originalShutdown()
+    Esp.ResetSelfTransparency()
+    if session.KhubTimebombPublic == API then session.KhubTimebombPublic = nil end
+    if not Khub._Destroyed then pcall(function() Khub:Destroy() end) end
+end
+session.KhubTimebombPublic = API
+track(RunService.Heartbeat:Connect(function()
+    if running and Khub._Destroyed then API.Shutdown() end
+end))
+Notify("Khub Timebomb Public", "Recovered features ready", 4)
+return API
